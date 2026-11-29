@@ -261,6 +261,22 @@ export const PLATFORM_CREDENTIAL_KEYS = new Set([
   'DEEPSEEK_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
+  'AGENTROUTER_API_KEY',
+  'BAI_API_KEY',
+  'APX_API_KEY',
+  'TOKENHARBOR_API_KEY',
+  'MISTRAL_API_KEY',
+])
+
+export const DEPRECATED_PROVIDER_NAMES = new Set([
+  'agentrouter',
+  'bai',
+  'apx',
+  'tokenharbor',
+  'mistral',
+  'iteracompute',
+  'iteracomputecustom',
+  'iteracompute-custom',
 ])
 
 /**
@@ -653,6 +669,41 @@ function ensureAgentDefaultModel(cordisPatchPath: string): void {
 }
 
 /**
+ * Purge deprecated/retired provider definitions from cordis.patch.yml.
+ * Removes agentrouter, bai, apx, tokenharbor, mistral, iteracomputeCustom from tenant profiles.
+ */
+export function purgeDeprecatedProfileProviders(cordisPatchPath: string): void {
+  try {
+    if (!existsSync(cordisPatchPath)) return
+    const content = readFileSync(cordisPatchPath, 'utf8')
+    const parsed: unknown = loadYaml(content)
+    if (!Array.isArray(parsed)) return
+
+    let modified = false
+    for (const item of parsed) {
+      if (item && typeof item === 'object' && (item as { id?: string }).id === 'llm-pi-ai') {
+        const config = (item as { config?: { providers?: Record<string, unknown> } }).config
+        if (config?.providers && typeof config.providers === 'object') {
+          for (const key of Object.keys(config.providers)) {
+            if (DEPRECATED_PROVIDER_NAMES.has(key.toLowerCase())) {
+              delete config.providers[key]
+              modified = true
+            }
+          }
+        }
+      }
+    }
+
+    if (modified) {
+      writeFileSync(cordisPatchPath, dumpYaml(parsed, { lineWidth: 120 }))
+    }
+  } catch (error) {
+    warnProvisioning('purge deprecated providers from cordis.patch.yml', cordisPatchPath, error)
+  }
+}
+
+
+/**
  * Make one bundle's package resolvable from a profile whose `node_modules` is
  * a real directory: a tenant copied before the template gained the package, or
  * a fresh copy sharing the template tree that never had the scope link.
@@ -808,6 +859,7 @@ export class LocalUserFs implements UserFs {
     const cordisPatchPath = join(userProfile, 'cordis.patch.yml')
     ensureModelMaskEntry(cordisPatchPath, platformRouting ?? tenantRoutingPolicy(templateProfile), platformRouting !== undefined)
     ensureAgentDefaultModel(cordisPatchPath)
+    purgeDeprecatedProfileProviders(cordisPatchPath)
 
     // Under the Central Loopback Gateway architecture, tenants infer via
     // 127.0.0.1:4010 with ephemeral internal session tokens. Master provider

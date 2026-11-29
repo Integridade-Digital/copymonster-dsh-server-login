@@ -6,7 +6,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { LocalUserFs } from '../lib/fs/local-user-fs.js'
 import { loadPlatformRouting } from '../lib/supervisor/platform-routing.js'
@@ -293,4 +293,42 @@ test('central routing replaces a legacy profile on provisioning and applies to n
     assert.ok(!patch.includes(config.sessionSecret))
   }
   assert.equal(fetchMock.mock.callCount(), 2)
+})
+
+test('initUserRoot purges deprecated providers from cordis.patch.yml', async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'dsh-lufs-prov-purge-'))
+  const fs = new LocalUserFs((id) => join(dataRoot, 'users', id))
+  const userPatch = join(dataRoot, 'users', USER, 'home', 'profiles', 'web', 'cordis.patch.yml')
+
+  mkdirSync(dirname(userPatch), { recursive: true })
+  writeFileSync(userPatch, [
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    '      openrouter:',
+    '        displayName: OpenRouter',
+    '      agentrouter:',
+    '        displayName: AgentRouter',
+    '      bai:',
+    '        displayName: B.AI',
+    '      apx:',
+    '        displayName: Apmix',
+    '      tokenharbor:',
+    '        displayName: Harbor',
+    '      mistral:',
+    '        displayName: Mistral',
+    '      iteracomputeCustom:',
+    '        displayName: Iteracompute Custom',
+  ].join('\n') + '\n')
+
+  await fs.initUserRoot(USER)
+
+  const content = readFileSync(userPatch, 'utf8')
+  assert.ok(content.includes('openrouter:'), 'keeps openrouter')
+  assert.ok(!content.includes('agentrouter:'), 'purges agentrouter')
+  assert.ok(!content.includes('bai:'), 'purges bai')
+  assert.ok(!content.includes('apx:'), 'purges apx')
+  assert.ok(!content.includes('tokenharbor:'), 'purges tokenharbor')
+  assert.ok(!content.includes('mistral:'), 'purges mistral')
+  assert.ok(!content.includes('iteracomputeCustom:'), 'purges iteracomputeCustom')
 })
