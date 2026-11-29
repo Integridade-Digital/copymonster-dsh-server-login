@@ -94,6 +94,7 @@ interface McpBundle {
 /** MCP bundles that must be present, in this order, in every tenant profile. */
 const MCP_BUNDLES: readonly McpBundle[] = [
   { bundle: '@deepseek-ai/dsh-experimental-zernio-mcp', rowId: 'zernio-mcp' },
+  { bundle: '@deepseek-ai/dsh-experimental-carousel-mcp', rowId: 'carousel-mcp' },
   { bundle: '@deepseek-ai/dsh-experimental-sendpulse-mcp', rowId: 'sendpulse-mcp' },
   { bundle: '@deepseek-ai/dsh-experimental-leadlovers-mcp', rowId: 'leadlovers-mcp' },
   { bundle: '@deepseek-ai/dsh-experimental-kiwify-mcp', rowId: 'kiwify-mcp' },

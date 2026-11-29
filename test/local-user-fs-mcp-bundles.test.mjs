@@ -15,12 +15,13 @@ const ORIGIN = 'https://u1.app.copymonster.co'
 
 const MCP_BUNDLES = [
   '@deepseek-ai/dsh-experimental-zernio-mcp',
+  '@deepseek-ai/dsh-experimental-carousel-mcp',
   '@deepseek-ai/dsh-experimental-sendpulse-mcp',
   '@deepseek-ai/dsh-experimental-leadlovers-mcp',
   '@deepseek-ai/dsh-experimental-kiwify-mcp',
 ]
 
-const ROW_IDS = ['zernio-mcp', 'sendpulse-mcp', 'leadlovers-mcp', 'kiwify-mcp']
+const ROW_IDS = ['zernio-mcp', 'carousel-mcp', 'sendpulse-mcp', 'leadlovers-mcp', 'kiwify-mcp']
 
 function makeUser(t) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'dsh-lufs-mcp-'))
@@ -160,7 +161,7 @@ test('MCP rows are idempotent and their origin follows the tenant origin', async
   await fs.initUserRoot(USER, undefined, 'https://u1.other.example')
   const patch = readFileSync(join(profile, 'cordis.patch.yml'), 'utf8')
   assert.ok(!patch.includes(ORIGIN), 'stale origins are replaced')
-  assert.equal((patch.match(/publicOrigin: https:\/\/u1\.other\.example/g) ?? []).length, 4)
+  assert.equal((patch.match(/publicOrigin: https:\/\/u1\.other\.example/g) ?? []).length, 5)
 })
 
 test('rows already present under an insert block are updated, not duplicated', async (t) => {
