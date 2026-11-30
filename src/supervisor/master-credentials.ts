@@ -276,6 +276,9 @@ export class MasterCredentialsResolver {
     if (normalized === 'cloudflare' || normalized === 'cloudflare-workers-ai' || normalized === 'workers-ai') {
       return creds['CLOUDFLARE_API_KEY'] || creds['CLOUDFLARE_API_TOKEN']
     }
+    if (normalized === 'fal' || normalized === 'fal.ai' || normalized === 'fal-ai') {
+      return creds['FAL_KEY'] || creds['FAL_AI_API_KEY'] || process.env.FAL_KEY || process.env.FAL_AI_API_KEY
+    }
 
     // 3. Fallback to UPPERCASE_API_KEY convention
     const envStyle = `${normalized.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`

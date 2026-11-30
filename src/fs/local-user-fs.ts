@@ -267,6 +267,8 @@ export const PLATFORM_CREDENTIAL_KEYS = new Set([
   'APX_API_KEY',
   'TOKENHARBOR_API_KEY',
   'MISTRAL_API_KEY',
+  'FAL_KEY',
+  'FAL_AI_API_KEY',
 ])
 
 export const DEPRECATED_PROVIDER_NAMES = new Set([
@@ -435,6 +437,25 @@ function restrictToOwner(targetPath: string): void {
  * @param bundle - bare bundle package name.
  * @param after - bundle to insert after; appended to the list when absent.
  */
+
+/**
+ * Remove a bundle from a profile package.json if present.
+ */
+function removeBundle(packageJsonPath: string, bundle: string): void {
+  try {
+    if (!existsSync(packageJsonPath)) return
+    const raw = readFileSync(packageJsonPath, 'utf8')
+    const manifest = JSON.parse(raw)
+    const profile = manifest?.dsh?.profile
+    if (profile === undefined || !Array.isArray(profile.bundles)) return
+    if (!profile.bundles.includes(bundle)) return
+    manifest.dsh.profile.bundles = profile.bundles.filter((b: string) => b !== bundle)
+    writeFileSync(packageJsonPath, `${JSON.stringify(manifest, undefined, 2)}\n`)
+  } catch (error) {
+    warnProvisioning(`remove ${bundle} bundle`, packageJsonPath, error)
+  }
+}
+
 function ensureBundle(packageJsonPath: string, bundle: string, after: string = WEB_APP_BUNDLE): void {
   try {
     if (!existsSync(packageJsonPath)) return
@@ -695,7 +716,13 @@ export function purgeDeprecatedProfileProviders(cordisPatchPath: string): void {
       }
     }
 
-    if (modified) {
+    for (const item of parsed) {
+        if (item && typeof item === 'object' && ((item as any).id === 'image-gen' || (item as any).id === 'dsh-image-gen')) {
+          (item as any).disabled = true
+          modified = true
+        }
+      }
+      if (modified) {
       writeFileSync(cordisPatchPath, dumpYaml(parsed, { lineWidth: 120 }))
     }
   } catch (error) {
@@ -837,6 +864,7 @@ export class LocalUserFs implements UserFs {
     // Always ensure the tenant's web profile includes the CopyMonster bundle
     const userPackageJson = join(userProfile, 'package.json')
     ensureBundle(userPackageJson, COPYMONSTER_BUNDLE)
+    removeBundle(userPackageJson, 'dsh-image-gen')
 
     // Existing profiles were copied before later template additions, so every
     // MCP bundle is backfilled on each launch rather than only at first

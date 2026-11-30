@@ -323,6 +323,109 @@ export class LlmLoopbackServer {
         }
       })
 
+      
+      // Fal.ai if configured
+      const falKey = await this.masterCredentials.resolveKeyForProvider("fal") || process.env.FAL_KEY || process.env.FAL_AI_API_KEY
+      if (falKey) {
+        try {
+          const model = body.model || "fal-ai/flux/schnell"
+          const imageSize = (body.width && body.height && body.height > body.width) ? "portrait_4_3" : "square_hd"
+          const falRes = await fetch(`https://fal.run/${model}`, {
+            method: "POST",
+            headers: {
+              "Authorization": `Key ${falKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              prompt: body.prompt.trim(),
+              image_size: imageSize,
+              num_inference_steps: body.num_steps ?? 4,
+              num_images: 1,
+              enable_safety_checker: true,
+            }),
+            signal: abortController.signal,
+          })
+
+          if (!falRes.ok) {
+            const errText = await falRes.text()
+            return reply.status(502).send({
+              error: {
+                message: `Fal.ai image generation failed: ${errText}`,
+                type: "upstream_error",
+              },
+            })
+          }
+
+          const falJson = await falRes.json() as { images?: Array<{ url: string }> }
+          const url = falJson.images?.[0]?.url
+          if (!url) {
+            return reply.status(502).send({
+              error: {
+                message: "Fal.ai returned no image URL",
+                type: "upstream_error",
+              },
+            })
+          }
+
+          return reply.status(200).send({
+            created: Math.floor(Date.now() / 1000),
+            data: [{ url }],
+          })
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return reply.status(502).send({
+            error: {
+              message: `Failed to connect to Fal.ai upstream: ${msg}`,
+              type: "upstream_error",
+            },
+          })
+        }
+      }
+
+      // OpenRouter image route if configured
+      const openRouterKey = await this.masterCredentials.resolveKeyForProvider("openrouter") || process.env.OPENROUTER_API_KEY
+      if (openRouterKey) {
+        try {
+          const model = body.model || "black-forest-labs/flux-1-schnell"
+          const orRes = await fetch("https://openrouter.ai/api/v1/images/generations", {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${openRouterKey}`,
+              "Content-Type": "application/json",
+              "HTTP-Referer": "https://copymonster.co",
+              "X-Title": "CopyMonster Central Gateway",
+            },
+            body: JSON.stringify({
+              model,
+              prompt: body.prompt.trim(),
+              size: (body.width && body.height && body.height > body.width) ? "1024x1280" : "1024x1024",
+            }),
+            signal: abortController.signal,
+          })
+
+          if (!orRes.ok) {
+            const errText = await orRes.text()
+            return reply.status(502).send({
+              error: {
+                message: `OpenRouter image generation failed: ${errText}`,
+                type: "upstream_error",
+              },
+            })
+          }
+
+          const orJson = await orRes.json() as any
+          return reply.status(200).send(orJson)
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return reply.status(502).send({
+            error: {
+              message: `Failed to connect to OpenRouter image upstream: ${msg}`,
+              type: "upstream_error",
+            },
+          })
+        }
+      }
+
       // 6. Check Cloudflare Workers AI credentials first
       const cfCreds = await this.masterCredentials.resolveCloudflareCredentials()
       if (cfCreds.accountId && cfCreds.apiKey) {
@@ -435,12 +538,14 @@ export class LlmLoopbackServer {
       // 8. No image generation provider configured
       return reply.status(502).send({
         error: {
-          message: 'No image generation provider configured. Admin must configure Cloudflare Workers AI in Settings > Models.',
+          message: 'No image generation provider configured. Admin must configure Fal.ai, OpenRouter, Cloudflare Workers AI, or OpenAI in Settings > Models.',
           type: 'configuration_error',
         },
       })
     }
 
+    this.app.post('/images/generations', imageHandler)
+    this.app.post('/v1/images/generations', imageHandler)
     this.app.post('/internal/v1/images/generations', imageHandler)
     this.app.post('/internal/v1/llm/images/generations', imageHandler)
   }
