@@ -1,7 +1,9 @@
 /**
  * Cached store for the centralized LLM routing configuration.
- * Fetches from Supabase `public.system_config` on boot and caches in memory
- * and optionally local disk for offline / network failure resilience.
+ *
+ * Reads the policy the Admin saves in Settings > Models from Supabase
+ * `public.platform_model_routing` on boot and caches it in memory and on local
+ * disk for offline / network failure resilience.
  * @module dsh-server-login/config/llm-central-store
  */
 
@@ -11,12 +13,17 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   type CentralRoutingConfig,
   CentralRoutingConfigSchema,
+  centralRoutingFromPlatformPolicy,
   DEFAULT_CENTRAL_ROUTING_CONFIG,
-  SYSTEM_CONFIG_LLM_ROUTING_KEY,
+  PLATFORM_MODEL_ROUTING_TABLE,
+  PlatformModelRoutingPolicySchema,
 } from './llm-central-routing.js'
 
 /** Default interval for the routing reload poll; the admin event makes it a backstop. */
 const DEFAULT_POLL_INTERVAL_MS = 30_000
+
+/** Local cache file name; the Admin policy is the only source it mirrors. */
+const CACHE_FILE_NAME = 'platform-model-routing.cache.json'
 
 /**
  * Whether two parsed routing configurations are equivalent.
@@ -59,7 +66,7 @@ export class CentralRoutingStore {
     this.supabaseClient = options.supabaseClient
     this.logger = options.logger
     if (options.cacheDir) {
-      this.cacheFilePath = join(options.cacheDir, 'llm-central-routing.cache.json')
+      this.cacheFilePath = join(options.cacheDir, CACHE_FILE_NAME)
     }
   }
 
@@ -77,7 +84,7 @@ export class CentralRoutingStore {
   /**
    * Load configuration on orchestrator startup.
    * Priority:
-   * 1. Supabase `public.system_config` (key = `llm.central_routing`)
+   * 1. Supabase `public.platform_model_routing` (the Admin's Settings > Models row)
    * 2. Local disk cache file (if Supabase is down or unreachable)
    * Throws if no configuration is found — the Admin must configure Settings > Models > Provider routing.
    */
@@ -95,40 +102,40 @@ export class CentralRoutingStore {
    * @returns the configuration now in effect.
    */
   public async reload(): Promise<CentralRoutingConfig> {
-    // 1. Try reading from Supabase
+    // 1. Try reading the Admin's policy from Supabase
     if (this.supabaseClient) {
       try {
         const { data, error } = await this.supabaseClient
-          .from('system_config')
-          .select('value')
-          .eq('key', SYSTEM_CONFIG_LLM_ROUTING_KEY)
+          .from(PLATFORM_MODEL_ROUTING_TABLE)
+          .select('policy')
+          .eq('singleton', true)
           .maybeSingle()
 
-        if (!error && data?.value) {
-          const parsed = CentralRoutingConfigSchema.safeParse(data.value)
+        if (!error && data?.policy) {
+          const parsed = PlatformModelRoutingPolicySchema.safeParse(data.policy)
           if (parsed.success) {
-            const changed = !sameRouting(this.config, parsed.data)
-            this.config = parsed.data
+            const next = centralRoutingFromPlatformPolicy(parsed.data)
+            const changed = !sameRouting(this.config, next)
+            this.config = next
             this.persistToDiskCache(this.config)
             if (changed) {
               this.logger?.info?.(
-                `[CentralRoutingStore] Reloaded LLM central routing (v${this.config.version}) from Supabase`,
+                '[CentralRoutingStore] Reloaded LLM routing from platform_model_routing.policy',
               )
             }
             return this.config
-          } else {
-            this.logger?.warn?.(
-              `[CentralRoutingStore] Supabase row for ${SYSTEM_CONFIG_LLM_ROUTING_KEY} failed validation: ${parsed.error.message}`,
-            )
           }
+          this.logger?.warn?.(
+            `[CentralRoutingStore] platform_model_routing.policy failed validation: ${parsed.error.message}`,
+          )
         } else if (error) {
           this.logger?.warn?.(
-            `[CentralRoutingStore] Supabase query for ${SYSTEM_CONFIG_LLM_ROUTING_KEY} returned error: ${error.message}`,
+            `[CentralRoutingStore] Supabase query for platform_model_routing.policy returned error: ${error.message}`,
           )
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        this.logger?.warn?.(`[CentralRoutingStore] Failed fetching config from Supabase: ${msg}`)
+        this.logger?.warn?.(`[CentralRoutingStore] Failed fetching platform_model_routing.policy: ${msg}`)
       }
     }
 
@@ -141,7 +148,7 @@ export class CentralRoutingStore {
     if (cached) {
       this.config = cached
       this.logger?.info?.(
-        `[CentralRoutingStore] Loaded LLM central routing from local cache file: ${this.cacheFilePath}`,
+        `[CentralRoutingStore] Loaded LLM routing from local cache file: ${this.cacheFilePath}`,
       )
       return this.config
     }
@@ -153,7 +160,7 @@ export class CentralRoutingStore {
     }
 
     // 4. No configuration found in production — fail explicitly
-    const msg = 'CentralRoutingStore: no LLM routing configuration found in Supabase (system_config.llm.central_routing) or local cache. Admin must configure Settings > Models > Provider routing.'
+    const msg = 'CentralRoutingStore: no LLM routing configuration found in Supabase (platform_model_routing.policy) or local cache. Admin must configure Settings > Models > Provider routing.'
     this.logger?.error?.(`[CentralRoutingStore] ${msg}`)
     throw new Error(msg)
   }
@@ -208,13 +215,13 @@ export class CentralRoutingStore {
   }
 
   /**
-   * Subscribe to Realtime changes on the routing row so an Admin save reaches
+   * Subscribe to Realtime changes on the policy row so an Admin save reaches
    * a live gateway immediately.
    *
-   * Realtime requires `system_config` in the `supabase_realtime` publication;
-   * when it is not, the subscription reports an error and the poll remains the
-   * delivery path. The orchestrator never depends on this channel for
-   * correctness, only for latency.
+   * Realtime requires `platform_model_routing` in the `supabase_realtime`
+   * publication; when it is not, the subscription reports an error and the poll
+   * remains the delivery path. The orchestrator never depends on this channel
+   * for correctness, only for latency.
    */
   public subscribeToChanges(): void {
     const client = this.supabaseClient as
@@ -225,13 +232,13 @@ export class CentralRoutingStore {
     const channelFactory = (client as { channel?: (name: string) => unknown }).channel
     if (typeof channelFactory !== 'function') return
     try {
-      const channel = (channelFactory.call(client, 'llm-routing-changes') as {
+      const channel = (channelFactory.call(client, 'platform-routing-changes') as {
         on: (event: string, filter: unknown, cb: () => void) => unknown
         subscribe: (cb?: (status: string, err?: unknown) => void) => unknown
       })
       channel.on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'system_config', filter: `key=eq.${SYSTEM_CONFIG_LLM_ROUTING_KEY}` },
+        { event: '*', schema: 'public', table: PLATFORM_MODEL_ROUTING_TABLE },
         () => {
           void this.triggerReload().catch((err: unknown) => {
             this.logger?.warn?.(`[CentralRoutingStore] Realtime reload failed: ${String(err)}`)

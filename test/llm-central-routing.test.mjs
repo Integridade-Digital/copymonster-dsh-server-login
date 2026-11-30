@@ -1,12 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { rmSync, existsSync, readFileSync } from 'node:fs'
+import { rmSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   CentralRoutingConfigSchema,
   DEFAULT_CENTRAL_ROUTING_CONFIG,
+  PLATFORM_MODEL_ROUTING_TABLE,
+  centralRoutingFromPlatformPolicy,
   parseCentralRoutingConfig,
-  SYSTEM_CONFIG_LLM_ROUTING_KEY,
 } from '../lib/config/llm-central-routing.js'
 import { CentralRoutingStore } from '../lib/config/llm-central-store.js'
 
@@ -25,6 +26,9 @@ test('llm-central-routing schema: DEFAULT_CENTRAL_ROUTING_CONFIG is valid', () =
   assert.equal(config.failover.primary.provider, '')
   assert.equal(config.failover.primary.model, '')
   assert.equal(config.failover.chain.length, 0)
+  assert.equal(config.image.provider, '')
+  assert.equal(config.image.model, '')
+  assert.equal(config.image.credentialRef, '')
 })
 
 test('llm-central-routing schema: rejects invalid configs', () => {
@@ -45,6 +49,40 @@ test('llm-central-routing schema: rejects invalid configs', () => {
   })
 })
 
+test('llm-central-routing mapping: copies the Admin policy verbatim', () => {
+  const config = centralRoutingFromPlatformPolicy({
+    primaryProvider: 'route-a',
+    primaryModel: 'model-a',
+    fallbackProvider: 'route-b',
+    fallbackModel: 'model-b',
+    fallbackPolicy: { enabled: true, maxAttempts: 2, timeoutMs: 30000 },
+    imageProvider: 'route-c',
+    imageModel: 'model-c',
+    imageCredentialRef: 'catalog:route-c',
+  })
+
+  assert.equal(config.failover.primary.provider, 'route-a')
+  assert.equal(config.failover.primary.model, 'model-a')
+  assert.equal(config.failover.enabled, true)
+  assert.deepEqual(config.failover.chain, [
+    { provider: 'route-b', model: 'model-b', maxRetries: 2, timeoutMs: 30000 },
+  ])
+  assert.deepEqual(config.image, {
+    provider: 'route-c',
+    model: 'model-c',
+    credentialRef: 'catalog:route-c',
+  })
+})
+
+test('llm-central-routing mapping: an empty Admin policy leaves every route empty', () => {
+  const config = centralRoutingFromPlatformPolicy({})
+  assert.equal(config.failover.primary.provider, '')
+  assert.equal(config.failover.primary.model, '')
+  assert.equal(config.failover.enabled, false)
+  assert.equal(config.failover.chain.length, 0)
+  assert.equal(config.image.provider, '')
+})
+
 test('CentralRoutingStore: throws when neither Supabase nor cache is available in production', async () => {
   const tmpDir = join('/tmp', `store-test-${Date.now()}`)
   const prevEnv = process.env.NODE_ENV
@@ -63,53 +101,31 @@ test('CentralRoutingStore: throws when neither Supabase nor cache is available i
   }
 })
 
-test('CentralRoutingStore: successfully loads and caches config from Supabase client', async () => {
+test('CentralRoutingStore: loads and caches the Admin policy from platform_model_routing', async () => {
   const tmpDir = join('/tmp', `store-test-sb-${Date.now()}`)
+  const policy = {
+    primaryProvider: 'route-a',
+    primaryModel: 'model-a',
+    fallbackProvider: 'route-b',
+    fallbackModel: 'model-b',
+    fallbackPolicy: { enabled: true, maxAttempts: 3, timeoutMs: 12000 },
+    imageProvider: 'route-c',
+    imageModel: 'model-c',
+    imageCredentialRef: 'catalog:route-c',
+  }
   const mockSupabase = {
     from(table) {
-      assert.equal(table, 'system_config')
+      assert.equal(table, PLATFORM_MODEL_ROUTING_TABLE)
       return {
         select(cols) {
+          assert.equal(cols, 'policy')
           return {
-            eq(keyCol, val) {
-              assert.equal(keyCol, 'key')
-              assert.equal(val, SYSTEM_CONFIG_LLM_ROUTING_KEY)
+            eq(column, value) {
+              assert.equal(column, 'singleton')
+              assert.equal(value, true)
               return {
                 async maybeSingle() {
-                  return {
-                    data: {
-                      value: {
-                        version: 2,
-                        mask: {
-                          enabled: true,
-                          publicModelId: 'copy-monster-default',
-                          publicModelName: 'Model CopyMonster Super',
-                          applyToTenantsOnly: true,
-                        },
-                        routing: {
-                          light: {
-                            provider: 'deepseek',
-                            model: 'deepseek-v4.1-flash',
-                            tasks: ['chat_title'],
-                          },
-                          heavy: {
-                            provider: 'deepseek',
-                            model: 'deepseek-v4.1-pro',
-                            tasks: ['code_refactor'],
-                          },
-                        },
-                        failover: {
-                          enabled: true,
-                          primary: {
-                            provider: 'deepseek',
-                            model: 'deepseek-v4.1-pro',
-                          },
-                          chain: [],
-                        },
-                      },
-                    },
-                    error: null,
-                  }
+                  return { data: { policy }, error: null }
                 },
               }
             },
@@ -125,13 +141,15 @@ test('CentralRoutingStore: successfully loads and caches config from Supabase cl
   })
 
   const cfg = await store.loadOnBoot()
-  assert.equal(cfg.version, 2)
-  assert.equal(cfg.mask.publicModelName, 'Model CopyMonster Super')
+  assert.equal(cfg.failover.primary.provider, 'route-a')
+  assert.equal(cfg.failover.primary.model, 'model-a')
+  assert.equal(cfg.failover.chain[0].provider, 'route-b')
+  assert.equal(cfg.image.model, 'model-c')
 
-  // Verify disk cache was updated
-  const cacheFile = join(tmpDir, 'llm-central-routing.cache.json')
+  // Verify disk cache mirrors the mapped Admin policy
+  const cacheFile = join(tmpDir, 'platform-model-routing.cache.json')
   const saved = JSON.parse(readFileSync(cacheFile, 'utf-8'))
-  assert.equal(saved.mask.publicModelName, 'Model CopyMonster Super')
+  assert.equal(saved.failover.primary.model, 'model-a')
 
   rmSync(tmpDir, { recursive: true, force: true })
 })
@@ -178,4 +196,12 @@ test('CentralRoutingStore: falls back to disk cache if Supabase query fails', as
   assert.equal(cfg.mask.publicModelName, 'Cached CopyMonster')
 
   rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('CentralRoutingConfigSchema accepts an explicit image route', () => {
+  const config = CentralRoutingConfigSchema.parse({
+    ...DEFAULT_CENTRAL_ROUTING_CONFIG,
+    image: { provider: 'route-c', model: 'model-c', credentialRef: 'catalog:route-c' },
+  })
+  assert.equal(config.image.provider, 'route-c')
 })

@@ -131,103 +131,6 @@ export interface TenantRoutingPolicy {
   readonly timeoutMs: number
 }
 
-/** Environment defaults, used only while the operator profile carries no policy. */
-const DEFAULT_PRIMARY_ROUTE: TenantModelRoute = { provider: 'openrouter', model: 'deepseek/deepseek-chat' }
-const DEFAULT_FALLBACK_ROUTE: TenantModelRoute = { provider: 'openrouter', model: 'openrouter/free' }
-
-/** Narrow one decoded YAML value to a plain object. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/** Read one non-empty string member, or undefined. */
-function stringMember(node: unknown, key: string): string | undefined {
-  if (!isRecord(node)) return undefined
-  const value = node[key]
-  return typeof value === 'string' && value !== '' ? value : undefined
-}
-
-/** Read one boolean member, or undefined. */
-function booleanMember(node: unknown, key: string): boolean | undefined {
-  if (!isRecord(node)) return undefined
-  const value = node[key]
-  return typeof value === 'boolean' ? value : undefined
-}
-
-/** Read one positive integer member, or undefined. */
-function countMember(node: unknown, key: string): number | undefined {
-  if (!isRecord(node)) return undefined
-  const value = node[key]
-  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined
-}
-
-/** Flatten a patch document's root rows and its `- insert:` groups. */
-function patchRows(document: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(document)) return []
-  const rows: Record<string, unknown>[] = []
-  for (const row of document) {
-    if (!isRecord(row)) continue
-    if (Array.isArray(row.insert)) {
-      for (const nested of row.insert) if (isRecord(nested)) rows.push(nested)
-      continue
-    }
-    rows.push(row)
-  }
-  return rows
-}
-
-/**
- * Platform routing policy the tenant profile must carry.
- *
- * The operator configures it once in Settings → Models, which stores the
- * `model-mask` row of the template profile. Tenants copy that policy on every
- * launch: the platform credential pays for the route, so it must not be left to
- * whatever a tenant profile was copied with. Environment values stand in until
- * the operator configures a policy.
- * @param templateProfile - the operator profile tenants are provisioned from, when present.
- * @returns the primary and fallback routes with the failover policy.
- */
-function tenantRoutingPolicy(templateProfile?: string): TenantRoutingPolicy {
-  const policy: TenantRoutingPolicy = {
-    primary: {
-      provider: process.env.DSH_SERVER_LOGIN_LLM_PRIMARY_PROVIDER ?? DEFAULT_PRIMARY_ROUTE.provider,
-      model: process.env.DSH_SERVER_LOGIN_LLM_PRIMARY_MODEL ?? DEFAULT_PRIMARY_ROUTE.model,
-    },
-    fallback: {
-      provider: process.env.DSH_SERVER_LOGIN_LLM_FALLBACK_PROVIDER ?? DEFAULT_FALLBACK_ROUTE.provider,
-      model: process.env.DSH_SERVER_LOGIN_LLM_FALLBACK_MODEL ?? DEFAULT_FALLBACK_ROUTE.model,
-    },
-    failoverEnabled: true,
-    maxAttempts: 2,
-    timeoutMs: 30000,
-  }
-  if (templateProfile === undefined) return policy
-  const patchPath = join(templateProfile, 'cordis.patch.yml')
-  if (!existsSync(patchPath)) return policy
-  try {
-    const row = patchRows(loadYaml(readFileSync(patchPath, 'utf8')))
-      .find(candidate => candidate.id === MODEL_MASK_ROW_ID)
-    const config = row?.config
-    const failover = isRecord(config) ? config.fallbackPolicy : undefined
-    return {
-      primary: {
-        provider: stringMember(config, 'primaryProvider') ?? policy.primary.provider,
-        model: stringMember(config, 'primaryModel') ?? policy.primary.model,
-      },
-      fallback: {
-        provider: stringMember(config, 'fallbackProvider') ?? policy.fallback.provider,
-        model: stringMember(config, 'fallbackModel') ?? policy.fallback.model,
-      },
-      failoverEnabled: booleanMember(failover, 'enabled') ?? policy.failoverEnabled,
-      maxAttempts: countMember(failover, 'maxAttempts') ?? policy.maxAttempts,
-      timeoutMs: countMember(failover, 'timeoutMs') ?? policy.timeoutMs,
-    }
-  } catch (error) {
-    warnProvisioning(`read ${MODEL_MASK_ROW_ID} routing policy`, patchPath, error)
-    return policy
-  }
-}
-
 /**
  * Tenant `settings.yaml` handed to the harness profile on boot.
  *
@@ -639,12 +542,12 @@ function ensureProviderModel(cordisPatchPath: string, provider: string, modelId:
  * Supabase (Settings > Models). No local primary/fallback routing is configured
  * here — the gateway is the single source of truth.
  * @param cordisPatchPath - the profile's `cordis.patch.yml`.
- * @param _policy - unused (kept for signature compatibility).
+ * @param strict - throw instead of warning when the profile patch is missing.
  */
-function ensureModelMaskEntry(cordisPatchPath: string, _policy: TenantRoutingPolicy, _strict = false): void {
+function ensureModelMaskEntry(cordisPatchPath: string, strict = false): void {
   try {
     if (!existsSync(cordisPatchPath)) {
-      if (_strict) throw new Error('Tenant profile patch is missing')
+      if (strict) throw new Error('Tenant profile patch is missing')
       return
     }
     writePatchRow(cordisPatchPath, MODEL_MASK_ROW_ID, [
@@ -661,7 +564,7 @@ function ensureModelMaskEntry(cordisPatchPath: string, _policy: TenantRoutingPol
       '    applyToTenantsOnly: true',
     ])
   } catch (error) {
-    if (_strict) throw error
+    if (strict) throw error
     warnProvisioning('ensure model-mask profile entry', cordisPatchPath, error)
   }
 }
@@ -886,7 +789,7 @@ export class LocalUserFs implements UserFs {
     // carrying the platform routing the operator configured in Settings, and pin
     // the default selection to that alias on every launch.
     const cordisPatchPath = join(userProfile, 'cordis.patch.yml')
-    ensureModelMaskEntry(cordisPatchPath, platformRouting ?? tenantRoutingPolicy(templateProfile), platformRouting !== undefined)
+    ensureModelMaskEntry(cordisPatchPath, platformRouting !== undefined)
     ensureAgentDefaultModel(cordisPatchPath)
     purgeDeprecatedProfileProviders(cordisPatchPath)
 

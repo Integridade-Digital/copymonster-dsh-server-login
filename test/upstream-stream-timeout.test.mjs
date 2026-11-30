@@ -18,7 +18,10 @@ function makeClient() {
   const masterCredentials = {
     resolveKeyForProvider: async () => 'sk-test',
   }
-  return new UpstreamLlmClient({ masterCredentials, centralRoutingStore })
+  const providerCatalog = {
+    resolve: async (provider) => ({ provider, baseUrl: `https://${provider}.example/v1` }),
+  }
+  return new UpstreamLlmClient({ masterCredentials, centralRoutingStore, providerCatalog })
 }
 
 function streamingResponse() {

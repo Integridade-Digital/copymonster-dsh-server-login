@@ -114,7 +114,7 @@ export interface ServerConfig {
   supabaseUrl: string
   /** Supabase anon/public key (required for Supabase Auth integration). */
   supabaseAnonKey: string
-  /** Supabase service_role key (required for reading system_config with RLS). */
+  /** Supabase service_role key (required for reading the platform routing policy with RLS). */
   supabaseServiceRoleKey: string
   /** HMAC key for the signed `sid` cookie; shared with the main app. */
   sessionSecret: string

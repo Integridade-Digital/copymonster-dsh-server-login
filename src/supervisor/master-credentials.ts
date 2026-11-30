@@ -164,6 +164,17 @@ export class MasterCredentialsResolver {
   }
 
   /**
+   * Resolve the path to the admin's live profile patch, which carries the
+   * provider definitions the Admin configured in Settings > Models.
+   */
+  public async getAdminProfilePatchPath(): Promise<string | undefined> {
+    const adminId = await this.findAdminUserId()
+    if (!adminId) return undefined
+    const patchPath = join(homeRoot(userRoot(this.dataRoot, adminId)), 'profiles', 'web', 'cordis.patch.yml')
+    return existsSync(patchPath) ? patchPath : undefined
+  }
+
+  /**
    * Read all available credentials in memory with caching.
    */
   public async getAllCredentials(): Promise<Record<string, string>> {
@@ -245,12 +256,13 @@ export class MasterCredentialsResolver {
   }
 
   /**
-   * Resolve an API key for a given provider or reference name.
-   * Handles aliases and provider name normalization:
-   * - "openrouter" -> OPENROUTER_API_KEY
-   * - "deepseek" / "deepseek-official" -> DEEPSEEK_API_KEY
-   * - "openai" -> OPENAI_API_KEY
-   * - "anthropic" -> ANTHROPIC_API_KEY
+   * Resolve an API key for a credential reference or provider route.
+   *
+   * The reference the catalog supplies (for example an `apiKeyEnv` value) wins;
+   * otherwise the `UPPERCASE_API_KEY` convention names the key. No provider is
+   * special-cased here.
+   * @param providerOrRef - credential reference or provider route.
+   * @returns the credential value, or undefined when none is configured.
    */
   public async resolveKeyForProvider(providerOrRef: string): Promise<string | undefined> {
     const creds = await this.getAllCredentials()
@@ -258,48 +270,15 @@ export class MasterCredentialsResolver {
     if (trimmed.startsWith('catalog:')) {
       trimmed = trimmed.slice(8).trim()
     }
+    if (trimmed === '') return undefined
 
-    // 1. Direct match on ref name (e.g. OPENROUTER_API_KEY)
+    // 1. Direct match on the reference name (e.g. OPENROUTER_API_KEY)
     if (creds[trimmed]) return creds[trimmed]
 
-    // 2. Normalized provider mapping
-    const normalized = trimmed.toLowerCase()
-    if (normalized === 'openrouter') {
-      return creds['OPENROUTER_API_KEY']
-    }
-    if (normalized === 'deepseek' || normalized === 'deepseek-official' || normalized === 'deepseek-chat') {
-      return creds['DEEPSEEK_API_KEY']
-    }
-    if (normalized === 'openai') {
-      return creds['OPENAI_API_KEY']
-    }
-    if (normalized === 'anthropic') {
-      return creds['ANTHROPIC_API_KEY']
-    }
-    if (normalized === 'cloudflare' || normalized === 'cloudflare-workers-ai' || normalized === 'workers-ai') {
-      return creds['CLOUDFLARE_API_KEY'] || creds['CLOUDFLARE_API_TOKEN']
-    }
-    if (normalized === 'fal' || normalized === 'fal.ai' || normalized === 'fal-ai') {
-      return creds['FAL_KEY'] || creds['FAL_AI_API_KEY'] || process.env.FAL_KEY || process.env.FAL_AI_API_KEY
-    }
-
-    // 3. Fallback to UPPERCASE_API_KEY convention
-    const envStyle = `${normalized.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`
+    // 2. UPPERCASE_API_KEY convention for the reference
+    const envStyle = `${trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`
     if (creds[envStyle]) return creds[envStyle]
 
     return undefined
-  }
-
-  /**
-   * Resolve Cloudflare Workers AI credentials (Account ID and API Key/Token).
-   */
-  public async resolveCloudflareCredentials(): Promise<{ accountId?: string; apiKey?: string }> {
-    const creds = await this.getAllCredentials()
-    const apiKey = creds['CLOUDFLARE_API_KEY'] || creds['CLOUDFLARE_API_TOKEN'] || creds['cloudflare'] || process.env.CLOUDFLARE_API_KEY || process.env.CLOUDFLARE_API_TOKEN
-    const accountId = creds['CLOUDFLARE_ACCOUNT_ID'] || creds['CLOUDFLARE_ACCOUNT'] || process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT
-    return {
-      accountId: accountId?.trim() || undefined,
-      apiKey: apiKey?.trim() || undefined,
-    }
   }
 }

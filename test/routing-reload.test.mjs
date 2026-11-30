@@ -7,26 +7,15 @@ import { CentralRoutingStore } from '../lib/config/llm-central-store.js'
 
 function routing(provider, model) {
   return {
-    version: 1,
-    mask: {
-      enabled: true,
-      publicModelId: 'copy-monster-default',
-      publicModelName: 'Model CopyMonster',
-      applyToTenantsOnly: true,
-    },
-    routing: {
-      light: { provider: '', model: '', tasks: [] },
-      heavy: { provider: '', model: '', tasks: [] },
-    },
-    failover: {
-      enabled: false,
-      primary: { provider, model },
-      chain: [],
-    },
+    primaryProvider: provider,
+    primaryModel: model,
+    fallbackProvider: '',
+    fallbackModel: '',
+    fallbackPolicy: { enabled: false, maxAttempts: 1, timeoutMs: 30000 },
   }
 }
 
-/** A Supabase stub whose single row can be swapped between reads. */
+/** A Supabase stub whose single policy row can be swapped between reads. */
 function makeClient(initial) {
   const state = { value: initial, reads: 0, failNext: false }
   const client = {
@@ -44,7 +33,7 @@ function makeClient(initial) {
             return { data: null, error: { message: 'boom' } }
           }
           state.reads += 1
-          return { data: { value: state.value }, error: null }
+          return { data: { policy: state.value }, error: null }
         },
       }
     },
@@ -53,32 +42,32 @@ function makeClient(initial) {
 }
 
 test('M-6: a live gateway swaps to the new provider after a reload', async () => {
-  const { client, state } = makeClient(routing('openrouter', 'old/model'))
+  const { client, state } = makeClient(routing('route-a', 'old/model'))
   const store = new CentralRoutingStore({ supabaseClient: client })
   await store.loadOnBoot()
-  assert.equal(store.getConfig().failover.primary.provider, 'openrouter')
+  assert.equal(store.getConfig().failover.primary.provider, 'route-a')
 
-  state.value = routing('deepseek', 'deepseek-chat')
+  state.value = routing('route-b', 'new-model')
   await store.triggerReload()
 
   // The next turn resolves through getConfig, so it sees the new route.
-  assert.equal(store.getConfig().failover.primary.provider, 'deepseek')
-  assert.equal(store.getConfig().failover.primary.model, 'deepseek-chat')
+  assert.equal(store.getConfig().failover.primary.provider, 'route-b')
+  assert.equal(store.getConfig().failover.primary.model, 'new-model')
 })
 
 test('M-6: an invalid row keeps the working route instead of blanking it', async () => {
-  const { client, state } = makeClient(routing('openrouter', 'good/model'))
+  const { client, state } = makeClient(routing('route-a', 'good/model'))
   const store = new CentralRoutingStore({ supabaseClient: client })
   await store.loadOnBoot()
 
-  state.value = { version: 1, failover: { primary: { provider: '', model: '' } } }
+  state.value = { primaryProvider: 42, primaryModel: 'x' }
   await store.triggerReload()
 
-  assert.equal(store.getConfig().failover.primary.provider, 'openrouter')
+  assert.equal(store.getConfig().failover.primary.provider, 'route-a')
 })
 
 test('M-6: a Supabase failure during reload keeps the loaded configuration', async () => {
-  const { client, state } = makeClient(routing('openrouter', 'good/model'))
+  const { client, state } = makeClient(routing('route-a', 'good/model'))
   const store = new CentralRoutingStore({ supabaseClient: client })
   await store.loadOnBoot()
 
@@ -89,7 +78,7 @@ test('M-6: a Supabase failure during reload keeps the loaded configuration', asy
 })
 
 test('M-6: concurrent reload triggers share one Supabase read', async () => {
-  const { client, state } = makeClient(routing('openrouter', 'a/model'))
+  const { client, state } = makeClient(routing('route-a', 'a/model'))
   const store = new CentralRoutingStore({ supabaseClient: client })
   await store.loadOnBoot()
   const before = state.reads
@@ -100,18 +89,18 @@ test('M-6: concurrent reload triggers share one Supabase read', async () => {
 })
 
 test('M-6: the poll adopts a change even when no event arrives', async () => {
-  const { client, state } = makeClient(routing('openrouter', 'first/model'))
+  const { client, state } = makeClient(routing('route-a', 'first/model'))
   const store = new CentralRoutingStore({ supabaseClient: client })
   await store.loadOnBoot()
 
-  state.value = routing('openai', 'second/model')
+  state.value = routing('route-b', 'second/model')
   store.startPolling(10)
   try {
     const deadline = Date.now() + 2_000
-    while (store.getConfig().failover.primary.provider !== 'openai' && Date.now() < deadline) {
+    while (store.getConfig().failover.primary.provider !== 'route-b' && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10))
     }
-    assert.equal(store.getConfig().failover.primary.provider, 'openai')
+    assert.equal(store.getConfig().failover.primary.provider, 'route-b')
   } finally {
     store.stopPolling()
   }

@@ -1,4 +1,5 @@
 import { CentralRoutingStore } from '../config/llm-central-store.js'
+import { ProviderCatalog } from '../config/provider-catalog.js'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 /**
  * Fastify bootstrap: assembles the HTTP server, registers plugins and routes,
@@ -152,9 +153,9 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
   app.decorate('userFs', userFs)
   app.decorate('identity', identity)
 
-  // Centralized LLM routing store: reads from Supabase public.system_config
-  // on boot with disk/memory fallback cache.
-  // Use service_role key to bypass RLS on system_config table.
+  // Centralized LLM routing store: reads the Admin's Settings > Models policy
+  // from Supabase public.platform_model_routing on boot with disk/memory fallback.
+  // Use the service_role key to bypass RLS on the routing table.
   let sbClient: SupabaseClient | null = null
   if (config.supabaseUrl && config.supabaseServiceRoleKey) {
     try {
@@ -181,11 +182,19 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     masterUsername: config.masterTenantUsername,
     logger: app.log,
   })
+  // Provider routes come from the same Settings > Models surface as the routing
+  // policy: the platform provider rows plus the Admin's live profile patch.
+  const providerCatalog = new ProviderCatalog({
+    supabaseClient: sbClient,
+    patchPath: () => masterCredentials.getAdminProfilePatchPath(),
+    logger: app.log,
+  })
   const llmGateway = new LlmLoopbackServer({
     config,
     db,
     centralRoutingStore,
     masterCredentials,
+    providerCatalog,
     logger: app.log,
   })
   app.decorate('masterCredentials', masterCredentials)

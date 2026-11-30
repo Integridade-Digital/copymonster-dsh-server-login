@@ -16,7 +16,7 @@ export function sanitizeUpstreamErrorMessage(raw: string, status: number): strin
     return "O serviço de IA está temporariamente indisponível. Tente novamente em instantes."
   }
   const lower = (raw || "").toLowerCase()
-  if (lower.includes("rate limit") || lower.includes("too many requests") || lower.includes("free-models")) {
+  if (lower.includes("rate limit") || lower.includes("too many requests")) {
     return "Limite de requisições excedido temporariamente. Por favor, aguarde alguns instantes e tente novamente."
   }
   if (lower.includes("credit") || lower.includes("quota") || lower.includes("balance") || lower.includes("billing")) {
@@ -29,13 +29,19 @@ export function sanitizeUpstreamErrorMessage(raw: string, status: number): strin
 }
 
 /**
- * Upstream LLM dispatcher: forwards inference requests to external providers
- * with SSE streaming and pre-chunk failover.
+ * Upstream LLM dispatcher: forwards inference requests to the provider and
+ * model the Admin selected in Settings > Models, with SSE streaming and
+ * pre-chunk failover. No provider, endpoint, or model is built into this module.
  * @module dsh-server-login/gateway/upstream-client
  */
 
 import { Readable } from 'node:stream'
 import type { CentralRoutingStore } from '../config/llm-central-store.js'
+import {
+  type ProviderEndpoint,
+  chatCompletionsUrl,
+  ProviderCatalog,
+} from '../config/provider-catalog.js'
 import { MasterCredentialsResolver, redactApiKey, redactSensitiveString } from '../supervisor/master-credentials.js'
 
 export interface ChatMessage {
@@ -61,6 +67,7 @@ export interface ChatCompletionRequest {
 export interface UpstreamClientOptions {
   masterCredentials: MasterCredentialsResolver
   centralRoutingStore: CentralRoutingStore
+  providerCatalog: ProviderCatalog
   logger?: {
     info(msg: string, ...args: unknown[]): void
     warn(msg: string, ...args: unknown[]): void
@@ -73,23 +80,22 @@ export type UpstreamResult =
   | { type: 'json'; status: number; data: unknown }
   | { type: 'error'; status: number; error: { message: string; type?: string; code?: string } }
 
-interface ResolvedRoute {
-  provider: string
-  model: string
-  url: string
-  headers: Record<string, string>
-}
-
 const FAILOVER_STATUS_CODES = new Set([401, 402, 403, 429, 500, 502, 503, 504])
+
+/** Tenant-safe report for a gateway whose Admin routing is incomplete. */
+const CONFIGURATION_ERROR_MESSAGE =
+  'O serviço de inteligência artificial não está configurado. Contate o administrador da plataforma.'
 
 export class UpstreamLlmClient {
   private readonly masterCredentials: MasterCredentialsResolver
   private readonly centralRoutingStore: CentralRoutingStore
+  private readonly providerCatalog: ProviderCatalog
   private readonly logger?: UpstreamClientOptions['logger']
 
   constructor(options: UpstreamClientOptions) {
     this.masterCredentials = options.masterCredentials
     this.centralRoutingStore = options.centralRoutingStore
+    this.providerCatalog = options.providerCatalog
     this.logger = options.logger ? {
       info: (msg: string, ...args: unknown[]) => options.logger?.info?.(redactSensitiveString(msg), ...args),
       warn: (msg: string, ...args: unknown[]) => options.logger?.warn?.(redactSensitiveString(msg), ...args),
@@ -99,89 +105,45 @@ export class UpstreamLlmClient {
 
   /**
    * Determine the target provider and model for a request.
-   * Throws if no primary provider is configured (Admin must set Settings > Models > Provider routing).
+   *
+   * The Admin's primary route is authoritative. The request's `model` field is
+   * the virtual mask alias and never selects an upstream model.
+   * @returns the configured primary provider route and model.
+   * @throws when the Admin has not configured a complete primary route.
    */
-  public resolveTargetRoute(requestedModel: string, providerOverride?: string, modelOverride?: string): { provider: string; model: string } {
-    if (providerOverride && modelOverride) {
-      return { provider: providerOverride, model: modelOverride }
-    }
-
+  public resolveTargetRoute(): { provider: string; model: string } {
     const cfg = this.centralRoutingStore.getConfig()
-    const primary = cfg.failover?.primary
-
-    if (!primary || !primary.provider || !primary.model) {
-      throw new Error('UpstreamLlmClient: no primary provider configured. Admin must set Settings > Models > Provider routing (primary provider and model).')
+    const primary = cfg.failover.primary
+    if (primary.provider === '' || primary.model === '') {
+      throw new Error(
+        'UpstreamLlmClient: no primary provider configured. Admin must set Settings > Models > Provider routing (primary provider and model).',
+      )
     }
-
-    const trimmed = (requestedModel || '').trim()
-
-    // Tenant alias or empty: route to central routing primary
-    if (!trimmed || trimmed === 'copymonster/copy-monster-default' || trimmed === 'copy-monster-default' || trimmed.startsWith('copymonster/')) {
-      return { provider: primary.provider, model: primary.model }
-    }
-
-    // Provider-prefixed model names
-    if (trimmed.startsWith('openrouter/')) {
-      return { provider: 'openrouter', model: trimmed.slice('openrouter/'.length) }
-    }
-    if (trimmed.startsWith('deepseek/')) {
-      return { provider: 'deepseek', model: trimmed.slice('deepseek/'.length) }
-    }
-    if (trimmed.startsWith('openai/')) {
-      return { provider: 'openai', model: trimmed.slice('openai/'.length) }
-    }
-    if (trimmed.startsWith('anthropic/')) {
-      return { provider: 'anthropic', model: trimmed.slice('anthropic/'.length) }
-    }
-
-    // Direct model name with configured primary provider
-    return { provider: primary.provider, model: trimmed }
+    return { provider: primary.provider, model: primary.model }
   }
 
   /**
-   * Build the upstream HTTP endpoint URL and headers for a provider.
+   * Resolve the upstream endpoint and credential for one provider route.
+   * @param provider - route the Admin selected.
+   * @returns the endpoint and its resolved API key, or undefined when either is missing.
    */
-  public async buildProviderEndpoint(provider: string, apiKey: string): Promise<{ url: string; headers: Record<string, string> }> {
-    const norm = provider.toLowerCase()
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${apiKey}`,
+  private async resolveRoute(
+    provider: string,
+  ): Promise<{ endpoint: ProviderEndpoint; key: string } | { endpoint?: ProviderEndpoint; key?: undefined }> {
+    const endpoint = await this.providerCatalog.resolve(provider)
+    if (endpoint === undefined) {
+      this.logger?.warn?.(`[LLM-GATEWAY] No endpoint configured for provider route "${provider}"`)
+      return {}
     }
-
-    if (norm === 'openrouter') {
-      headers['HTTP-Referer'] = 'https://copymonster.co'
-      headers['X-Title'] = 'CopyMonster'
-      return {
-        url: 'https://openrouter.ai/api/v1/chat/completions',
-        headers,
-      }
-    }
-
-    if (norm === 'deepseek' || norm === 'deepseek-official' || norm === 'deepseek-chat') {
-      return {
-        url: 'https://api.deepseek.com/chat/completions',
-        headers,
-      }
-    }
-
-    if (norm === 'openai') {
-      return {
-        url: 'https://api.openai.com/v1/chat/completions',
-        headers,
-      }
-    }
-
-    // Fallback default: OpenRouter standard format
-    headers['HTTP-Referer'] = 'https://copymonster.co'
-    headers['X-Title'] = 'CopyMonster'
-    return {
-      url: 'https://openrouter.ai/api/v1/chat/completions',
-      headers,
-    }
+    const key = await this.masterCredentials.resolveKeyForProvider(endpoint.apiKeyEnv ?? provider)
+    return { endpoint, key }
   }
 
   /**
    * Execute an upstream chat completion request with pre-chunk failover.
+   * @param body - tenant request; its `model` is replaced by the Admin's route.
+   * @param options - abort signal and tenant label for logs.
+   * @returns a stream, a JSON response, or a tenant-safe error.
    */
   public async dispatch(
     body: ChatCompletionRequest,
@@ -190,12 +152,32 @@ export class UpstreamLlmClient {
     const isStream = body.stream === true
     const cfg = this.centralRoutingStore.getConfig()
 
-    // 1. Determine primary route
-    const primaryTarget = this.resolveTargetRoute(body.model)
-    const primaryKey = await this.masterCredentials.resolveKeyForProvider(primaryTarget.provider)
+    // 1. Determine the Admin's primary route
+    let primaryTarget: { provider: string; model: string }
+    try {
+      primaryTarget = this.resolveTargetRoute()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.logger?.error?.(`[LLM-GATEWAY] ${msg}`)
+      return {
+        type: 'error',
+        status: 503,
+        error: { message: CONFIGURATION_ERROR_MESSAGE, type: 'configuration_error' },
+      }
+    }
 
-    const fallbackCandidate = cfg.failover?.chain?.[0]
-    const hasFailover = cfg.failover?.enabled !== false && fallbackCandidate !== undefined
+    const primaryRoute = await this.resolveRoute(primaryTarget.provider)
+    if (primaryRoute.endpoint === undefined) {
+      return {
+        type: 'error',
+        status: 503,
+        error: { message: CONFIGURATION_ERROR_MESSAGE, type: 'configuration_error' },
+      }
+    }
+    const primaryKey = primaryRoute.key
+
+    const fallbackSteps = cfg.failover.enabled ? cfg.failover.chain : []
+    const hasFailover = fallbackSteps.length > 0
 
     // Helper to attempt a single upstream call.
     //
@@ -204,18 +186,22 @@ export class UpstreamLlmClient {
     // because a 60 s wall-clock deadline would otherwise abort long SSE
     // generations mid-stream. The returned `releaseTimeout` is that hook.
     const tryCall = async (
-      provider: string,
+      endpoint: ProviderEndpoint,
       model: string,
       key: string,
     ): Promise<{ res?: Response; error?: Error; releaseTimeout?: () => void }> => {
-      const { url, headers } = await this.buildProviderEndpoint(provider, key)
+      const url = chatCompletionsUrl(endpoint.baseUrl)
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${key}`,
+      }
       const payload = {
         ...body,
         model,
       }
 
       this.logger?.info?.(
-        `[LLM-GATEWAY] Dispatching to ${provider} (${model}) with key ${redactApiKey(key)} for tenant ${options?.tenantSlug ?? 'unknown'}`,
+        `[LLM-GATEWAY] Dispatching to ${endpoint.provider} (${model}) with key ${redactApiKey(key)} for tenant ${options?.tenantSlug ?? 'unknown'}`,
       )
 
       const timeoutController = new AbortController()
@@ -240,16 +226,14 @@ export class UpstreamLlmClient {
       }
     }
 
-    // 2. Attempt primary provider if key is available
+    // 2. Attempt the Admin's primary provider when its credential is available
     let activeRes: Response | undefined
-    let activeProvider = primaryTarget.provider
-    let activeModel = primaryTarget.model
     // Release of the winning attempt's header timeout; streaming bodies keep
     // it alive until the stream is handed off (see `tryCall`).
     let releaseActiveTimeout: (() => void) | undefined
 
     if (primaryKey) {
-      const primaryAttempt = await tryCall(primaryTarget.provider, primaryTarget.model, primaryKey)
+      const primaryAttempt = await tryCall(primaryRoute.endpoint, primaryTarget.model, primaryKey)
       if (primaryAttempt.res) {
         activeRes = primaryAttempt.res
         releaseActiveTimeout = primaryAttempt.releaseTimeout
@@ -267,25 +251,29 @@ export class UpstreamLlmClient {
     // 3. Pre-chunk failover if primary failed or returned an eligible HTTP error code
     const needsFailover = !activeRes || FAILOVER_STATUS_CODES.has(activeRes.status)
 
-    if (needsFailover && hasFailover && fallbackCandidate) {
-      const fallbackProvider = fallbackCandidate.provider
-      const fallbackModel = fallbackCandidate.model
-      const fallbackKey = await this.masterCredentials.resolveKeyForProvider(fallbackProvider)
+    if (needsFailover && hasFailover) {
+      for (const step of fallbackSteps) {
+        const fallbackRoute = await this.resolveRoute(step.provider)
+        if (fallbackRoute.endpoint === undefined || fallbackRoute.key === undefined) {
+          this.logger?.warn?.(
+            `[LLM-GATEWAY] Fallback provider ${step.provider} is missing an endpoint or credential`,
+          )
+          continue
+        }
 
-      if (fallbackKey) {
         const primaryStatus = activeRes ? activeRes.status : 'network_error'
         this.logger?.warn?.(
-          `[LLM-GATEWAY] Failover triggered: ${primaryTarget.provider} (status: ${primaryStatus}) -> ${fallbackProvider} (${fallbackModel}) for tenant ${options?.tenantSlug ?? 'unknown'}`,
+          `[LLM-GATEWAY] Failover triggered: ${primaryTarget.provider} (status: ${primaryStatus}) -> ${step.provider} (${step.model}) for tenant ${options?.tenantSlug ?? 'unknown'}`,
         )
 
-        const fallbackAttempt = await tryCall(fallbackProvider, fallbackModel, fallbackKey)
+        const fallbackAttempt = await tryCall(fallbackRoute.endpoint, step.model, fallbackRoute.key)
         if (fallbackAttempt.res && fallbackAttempt.res.ok) {
           releaseActiveTimeout?.()
           activeRes = fallbackAttempt.res
           releaseActiveTimeout = fallbackAttempt.releaseTimeout
-          activeProvider = fallbackProvider
-          activeModel = fallbackModel
-        } else if (fallbackAttempt.res && !activeRes) {
+          break
+        }
+        if (fallbackAttempt.res && !activeRes) {
           activeRes = fallbackAttempt.res
           releaseActiveTimeout = fallbackAttempt.releaseTimeout
         } else {
@@ -296,6 +284,13 @@ export class UpstreamLlmClient {
 
     // If still no response obtained
     if (!activeRes) {
+      if (primaryKey === undefined) {
+        return {
+          type: 'error',
+          status: 503,
+          error: { message: CONFIGURATION_ERROR_MESSAGE, type: 'configuration_error' },
+        }
+      }
       return {
         type: 'error',
         status: 502,
@@ -375,7 +370,7 @@ export class UpstreamLlmClient {
         status: activeRes.status,
         data,
       }
-    } catch (err) {
+    } catch {
       releaseActiveTimeout?.()
       return {
         type: 'error',

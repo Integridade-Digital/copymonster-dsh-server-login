@@ -66,14 +66,26 @@ function createTestSetup(overrides = {}) {
     ...overrides.config,
   }
 
+  const providerCatalog = overrides.providerCatalog ?? {
+    resolve: async (provider) => ({
+      provider,
+      baseUrl: provider === 'openrouter'
+        ? 'https://openrouter.ai/api/v1'
+        : provider === 'deepseek'
+          ? 'https://api.deepseek.com/v1'
+          : `https://${provider}.example/v1`,
+    }),
+  }
+
   const server = new LlmLoopbackServer({
     config,
     db: mockDb,
     centralRoutingStore: routingStore,
     masterCredentials: credentialsResolver,
+    providerCatalog,
   })
 
-  return { server, routingStore, credentialsResolver, mockDb }
+  return { server, routingStore, credentialsResolver, mockDb, providerCatalog }
 }
 
 test('llm gateway: GET /internal/health returns status ok', async () => {
@@ -152,10 +164,12 @@ test('llm gateway: rejects requests for unknown or disabled tenant with 403', as
 
 test('llm gateway: successfully dispatches non-streaming chat completion', async () => {
   const oldFetch = globalThis.fetch
+  let capturedBody
   globalThis.fetch = async (url, options) => {
     assert.match(url, /deepseek\.com/)
     const headers = options.headers
     assert.equal(headers['Authorization'], 'Bearer sk-ds-test-key')
+    capturedBody = JSON.parse(options.body)
 
     return new Response(
       JSON.stringify({
@@ -182,7 +196,7 @@ test('llm gateway: successfully dispatches non-streaming chat completion', async
       url: '/internal/v1/llm/chat/completions',
       headers: { authorization: `Bearer ${token}` },
       payload: {
-        model: 'copymonster/copy-monster-default',
+        model: 'tenant-supplied-model',
         messages: [{ role: 'user', content: 'Hello' }],
       },
     })
@@ -190,6 +204,7 @@ test('llm gateway: successfully dispatches non-streaming chat completion', async
     assert.equal(res.statusCode, 200)
     const body = JSON.parse(res.body)
     assert.equal(body.choices[0].message.content, 'Hello from DeepSeek!')
+    assert.equal(capturedBody.model, 'deepseek-chat', 'Admin model wins over the tenant payload')
   } finally {
     globalThis.fetch = oldFetch
   }
@@ -379,7 +394,7 @@ test('llm gateway: image generation rejects disabled tenant with 403', async () 
   assert.equal(res.statusCode, 403)
 })
 
-test('llm gateway: image generation returns 502 when no provider is configured', async () => {
+test('llm gateway: image generation returns 502 when no image route is configured', async () => {
   const { server } = createTestSetup()
   const token = createTenantToken({
     userId: 'user-1',
@@ -394,67 +409,10 @@ test('llm gateway: image generation returns 502 when no provider is configured',
   })
   assert.equal(res.statusCode, 502)
   const body = JSON.parse(res.body)
-  assert.match(body.error.message, /No image generation provider configured/i)
+  assert.match(body.error.message, /No image generation model configured/i)
 })
 
-test('llm gateway: image generation successfully dispatches to Cloudflare Workers AI', async () => {
-  const oldFetch = globalThis.fetch
-  let capturedUrl = ''
-  let capturedHeaders = {}
-  let capturedBody = null
-
-  globalThis.fetch = async (url, options) => {
-    capturedUrl = String(url)
-    capturedHeaders = options.headers
-    capturedBody = JSON.parse(options.body)
-
-    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-    return new Response(fakePng, {
-      status: 200,
-      headers: { 'Content-Type': 'image/png' },
-    })
-  }
-
-  try {
-    const { server, credentialsResolver } = createTestSetup()
-    credentialsResolver.resolveCloudflareCredentials = async () => ({
-      accountId: 'cf-test-account-123',
-      apiKey: 'cf-test-api-token-456',
-    })
-
-    const token = createTenantToken({
-      userId: 'user-1',
-      slug: 'tenant-one',
-      secret: SECRET,
-    })
-
-    const res = await server.getFastify().inject({
-      method: 'POST',
-      url: '/internal/v1/images/generations',
-      headers: { authorization: `Bearer ${token}` },
-      payload: {
-        prompt: 'A futuristic landing page banner with a friendly monster mascot',
-      },
-    })
-
-    assert.equal(res.statusCode, 200)
-    const body = JSON.parse(res.body)
-    assert.ok(body.created)
-    assert.equal(body.data.length, 1)
-    assert.equal(body.data[0].mime_type, 'image/png')
-    assert.ok(body.data[0].b64_json.length > 0)
-
-    // Verify upstream call parameters
-    assert.match(capturedUrl, /api\.cloudflare\.com\/client\/v4\/accounts\/cf-test-account-123\/ai\/run\/@cf\/black-forest-labs\/flux-1-schnell/)
-    assert.equal(capturedHeaders['Authorization'], 'Bearer cf-test-api-token-456')
-    assert.equal(capturedBody.prompt, 'A futuristic landing page banner with a friendly monster mascot')
-    assert.equal(capturedBody.num_steps, 4)
-  } finally {
-    globalThis.fetch = oldFetch
-  }
-})
-
-test('llm gateway: image generation dispatches to OpenRouter when provider is openrouter', async () => {
+test('llm gateway: image generation uses exactly the Admin image route and model', async () => {
   const oldFetch = globalThis.fetch
   let capturedUrl = ''
   let capturedHeaders = {}
@@ -467,7 +425,7 @@ test('llm gateway: image generation dispatches to OpenRouter when provider is op
 
     return new Response(JSON.stringify({
       created: 123456789,
-      data: [{ url: 'https://openrouter.ai/sample-image.png' }],
+      data: [{ url: 'https://images.example/sample.png' }],
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
@@ -475,11 +433,25 @@ test('llm gateway: image generation dispatches to OpenRouter when provider is op
   }
 
   try {
-    const { server, credentialsResolver } = createTestSetup()
-    credentialsResolver.resolveKeyForProvider = async (p) => {
-      if (p === 'openrouter') return 'sk-or-test-key-123'
-      return undefined
-    }
+    const { server, credentialsResolver } = createTestSetup({
+      routing: {
+        version: 1,
+        mask: { enabled: true, publicModelId: 'copy-monster-default', publicModelName: 'Model CopyMonster', applyToTenantsOnly: true },
+        routing: {
+          light: { provider: '', model: '', tasks: [] },
+          heavy: { provider: '', model: '', tasks: [] },
+        },
+        failover: { enabled: false, primary: { provider: 'route-a', model: 'model-a' }, chain: [] },
+        image: { provider: 'image-route', model: 'admin/image-model', credentialRef: 'catalog:image-route' },
+      },
+      providerCatalog: {
+        resolve: async (provider) => provider === 'image-route'
+          ? { provider, baseUrl: 'https://images.example/v1', apiKeyEnv: 'IMAGE_ROUTE_API_KEY' }
+          : undefined,
+      },
+    })
+    credentialsResolver.resolveKeyForProvider = async (ref) =>
+      ref === 'catalog:image-route' ? 'image-route-key' : undefined
 
     const token = createTenantToken({
       userId: 'user-1',
@@ -493,71 +465,74 @@ test('llm gateway: image generation dispatches to OpenRouter when provider is op
       headers: { authorization: `Bearer ${token}` },
       payload: {
         prompt: 'A high converting carousel cover',
-        provider: 'openrouter',
-        model: 'black-forest-labs/flux-1-schnell',
+        provider: 'tenant-chosen-provider',
+        model: 'tenant-chosen-model',
       },
     })
 
     assert.equal(res.statusCode, 200)
-    const body = JSON.parse(res.body)
-    assert.equal(body.data[0].url, 'https://openrouter.ai/sample-image.png')
-    assert.match(capturedUrl, /openrouter\.ai\/api\/v1\/images/)
-    assert.equal(capturedHeaders['Authorization'], 'Bearer sk-or-test-key-123')
-    assert.equal(capturedBody.model, 'black-forest-labs/flux-1-schnell')
+    assert.match(capturedUrl, /images\.example\/v1\/images\/generations$/)
+    assert.equal(capturedHeaders['Authorization'], 'Bearer image-route-key')
+    assert.equal(capturedBody.model, 'admin/image-model', 'tenant model is ignored')
+    assert.equal(capturedBody.prompt, 'A high converting carousel cover')
   } finally {
     globalThis.fetch = oldFetch
   }
 })
 
-test('llm gateway: image generation dispatches to Fal.ai when provider is fal.ai', async () => {
-  const oldFetch = globalThis.fetch
-  let capturedUrl = ''
-  let capturedHeaders = {}
-  let capturedBody = null
-
-  globalThis.fetch = async (url, options) => {
-    capturedUrl = String(url)
-    capturedHeaders = options.headers
-    capturedBody = JSON.parse(options.body)
-
-    return new Response(JSON.stringify({
-      images: [{ url: 'https://fal.media/files/sample.png' }],
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    })
-  }
-
-  try {
-    const { server, credentialsResolver } = createTestSetup()
-    credentialsResolver.resolveKeyForProvider = async (p) => {
-      if (p === 'fal') return 'fal-test-key-123'
-      return undefined
-    }
-
-    const token = createTenantToken({
-      userId: 'user-1',
-      slug: 'tenant-one',
-      secret: SECRET,
-    })
-
-    const res = await server.getFastify().inject({
-      method: 'POST',
-      url: '/internal/v1/images/generations',
-      headers: { authorization: `Bearer ${token}` },
-      payload: {
-        prompt: 'A luxury vector design slide',
-        provider: 'fal.ai',
-        model: 'fal-ai/recraft-v3',
+test('llm gateway: image generation fails explicitly when the Admin image route is missing', async () => {
+  const { server } = createTestSetup({
+    routing: {
+      version: 1,
+      mask: { enabled: true, publicModelId: 'copy-monster-default', publicModelName: 'Model CopyMonster', applyToTenantsOnly: true },
+      routing: {
+        light: { provider: '', model: '', tasks: [] },
+        heavy: { provider: '', model: '', tasks: [] },
       },
-    })
+      failover: { enabled: false, primary: { provider: 'route-a', model: 'model-a' }, chain: [] },
+      image: { provider: 'missing-route', model: 'admin/image-model', credentialRef: '' },
+    },
+  })
+  const token = createTenantToken({
+    userId: 'user-1',
+    slug: 'tenant-one',
+    secret: SECRET,
+  })
+  const res = await server.getFastify().inject({
+    method: 'POST',
+    url: '/internal/v1/images/generations',
+    headers: { authorization: `Bearer ${token}` },
+    payload: { prompt: 'A slide' },
+  })
+  assert.equal(res.statusCode, 502)
+  assert.equal(JSON.parse(res.body).error.type, 'configuration_error')
+})
 
-    assert.equal(res.statusCode, 200)
-    const body = JSON.parse(res.body)
-    assert.equal(body.data[0].url, 'https://fal.media/files/sample.png')
-    assert.match(capturedUrl, /fal\.run\/fal-ai\/recraft-v3/)
-    assert.equal(capturedHeaders['Authorization'], 'Key fal-test-key-123')
-  } finally {
-    globalThis.fetch = oldFetch
-  }
+test('llm gateway: chat fails explicitly when the Admin primary route is empty', async () => {
+  const { server } = createTestSetup({
+    routing: {
+      version: 1,
+      mask: { enabled: true, publicModelId: 'copy-monster-default', publicModelName: 'Model CopyMonster', applyToTenantsOnly: true },
+      routing: {
+        light: { provider: '', model: '', tasks: [] },
+        heavy: { provider: '', model: '', tasks: [] },
+      },
+      failover: { enabled: false, primary: { provider: '', model: '' }, chain: [] },
+    },
+  })
+  const token = createTenantToken({
+    userId: 'user-1',
+    slug: 'tenant-one',
+    secret: SECRET,
+  })
+  const res = await server.getFastify().inject({
+    method: 'POST',
+    url: '/internal/v1/llm/chat/completions',
+    headers: { authorization: `Bearer ${token}` },
+    payload: { model: 'copymonster/copy-monster-default', messages: [{ role: 'user', content: 'hi' }] },
+  })
+  assert.equal(res.statusCode, 503)
+  const body = JSON.parse(res.body)
+  assert.equal(body.error.type, 'configuration_error')
+  assert.doesNotMatch(res.body, /https?:\/\//i)
 })

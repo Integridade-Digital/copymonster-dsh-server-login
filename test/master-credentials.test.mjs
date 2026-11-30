@@ -50,7 +50,7 @@ refs:
   const deepseekKey = await resolver.resolveKeyForProvider('deepseek')
   assert.equal(deepseekKey, 'sk-ds-admin-vault-key')
 
-  const deepseekOfficialKey = await resolver.resolveKeyForProvider('deepseek-official')
+  const deepseekOfficialKey = await resolver.resolveKeyForProvider('DEEPSEEK_API_KEY')
   assert.equal(deepseekOfficialKey, 'sk-ds-admin-vault-key')
 
   const unknown = await resolver.resolveKeyForProvider('nonexistent')
