@@ -254,7 +254,10 @@ export class MasterCredentialsResolver {
    */
   public async resolveKeyForProvider(providerOrRef: string): Promise<string | undefined> {
     const creds = await this.getAllCredentials()
-    const trimmed = providerOrRef.trim()
+    let trimmed = providerOrRef.trim()
+    if (trimmed.startsWith('catalog:')) {
+      trimmed = trimmed.slice(8).trim()
+    }
 
     // 1. Direct match on ref name (e.g. OPENROUTER_API_KEY)
     if (creds[trimmed]) return creds[trimmed]

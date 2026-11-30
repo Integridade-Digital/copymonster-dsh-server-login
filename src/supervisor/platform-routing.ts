@@ -16,7 +16,10 @@ const responseSchema = z.object({
       maxAttempts: z.number().int().positive(),
       timeoutMs: z.number().int().positive(),
     }),
-  }).nullable(),
+    imageProvider: routeId.optional(),
+    imageModel: routeId.optional(),
+    imageCredentialRef: routeId.optional(),
+  }).passthrough().nullable(),
 })
 
 /** Load the platform policy before preparing a local DSH profile. */

@@ -453,3 +453,111 @@ test('llm gateway: image generation successfully dispatches to Cloudflare Worker
     globalThis.fetch = oldFetch
   }
 })
+
+test('llm gateway: image generation dispatches to OpenRouter when provider is openrouter', async () => {
+  const oldFetch = globalThis.fetch
+  let capturedUrl = ''
+  let capturedHeaders = {}
+  let capturedBody = null
+
+  globalThis.fetch = async (url, options) => {
+    capturedUrl = String(url)
+    capturedHeaders = options.headers
+    capturedBody = JSON.parse(options.body)
+
+    return new Response(JSON.stringify({
+      created: 123456789,
+      data: [{ url: 'https://openrouter.ai/sample-image.png' }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
+  try {
+    const { server, credentialsResolver } = createTestSetup()
+    credentialsResolver.resolveKeyForProvider = async (p) => {
+      if (p === 'openrouter') return 'sk-or-test-key-123'
+      return undefined
+    }
+
+    const token = createTenantToken({
+      userId: 'user-1',
+      slug: 'tenant-one',
+      secret: SECRET,
+    })
+
+    const res = await server.getFastify().inject({
+      method: 'POST',
+      url: '/internal/v1/images/generations',
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        prompt: 'A high converting carousel cover',
+        provider: 'openrouter',
+        model: 'black-forest-labs/flux-1-schnell',
+      },
+    })
+
+    assert.equal(res.statusCode, 200)
+    const body = JSON.parse(res.body)
+    assert.equal(body.data[0].url, 'https://openrouter.ai/sample-image.png')
+    assert.match(capturedUrl, /openrouter\.ai\/api\/v1\/images/)
+    assert.equal(capturedHeaders['Authorization'], 'Bearer sk-or-test-key-123')
+    assert.equal(capturedBody.model, 'black-forest-labs/flux-1-schnell')
+  } finally {
+    globalThis.fetch = oldFetch
+  }
+})
+
+test('llm gateway: image generation dispatches to Fal.ai when provider is fal.ai', async () => {
+  const oldFetch = globalThis.fetch
+  let capturedUrl = ''
+  let capturedHeaders = {}
+  let capturedBody = null
+
+  globalThis.fetch = async (url, options) => {
+    capturedUrl = String(url)
+    capturedHeaders = options.headers
+    capturedBody = JSON.parse(options.body)
+
+    return new Response(JSON.stringify({
+      images: [{ url: 'https://fal.media/files/sample.png' }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
+  try {
+    const { server, credentialsResolver } = createTestSetup()
+    credentialsResolver.resolveKeyForProvider = async (p) => {
+      if (p === 'fal') return 'fal-test-key-123'
+      return undefined
+    }
+
+    const token = createTenantToken({
+      userId: 'user-1',
+      slug: 'tenant-one',
+      secret: SECRET,
+    })
+
+    const res = await server.getFastify().inject({
+      method: 'POST',
+      url: '/internal/v1/images/generations',
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        prompt: 'A luxury vector design slide',
+        provider: 'fal.ai',
+        model: 'fal-ai/recraft-v3',
+      },
+    })
+
+    assert.equal(res.statusCode, 200)
+    const body = JSON.parse(res.body)
+    assert.equal(body.data[0].url, 'https://fal.media/files/sample.png')
+    assert.match(capturedUrl, /fal\.run\/fal-ai\/recraft-v3/)
+    assert.equal(capturedHeaders['Authorization'], 'Key fal-test-key-123')
+  } finally {
+    globalThis.fetch = oldFetch
+  }
+})

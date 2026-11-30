@@ -301,6 +301,7 @@ export class LlmLoopbackServer {
       // 4. Validate body
       const body = request.body as {
         prompt?: string
+        provider?: string
         model?: string
         num_steps?: number
         width?: number
