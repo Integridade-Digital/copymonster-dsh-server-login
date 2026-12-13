@@ -370,16 +370,26 @@ export class LlmLoopbackServer {
       }
 
       try {
-        const payload: Record<string, unknown> = {
-          model: image.model,
-          prompt: body.prompt.trim(),
-          n: 1,
-        }
-        if (typeof body.width === 'number' && typeof body.height === 'number') {
-          payload.size = `${body.width}x${body.height}`
+        const isWorkersAi = isCloudflareWorkersAi(image.provider, endpoint.baseUrl)
+        const upstreamUrl = isWorkersAi
+          ? workersAiRunUrl(expandEnvVars(endpoint.baseUrl), image.model)
+          : imageGenerationsUrl(endpoint.baseUrl)
+
+        let payload: Record<string, unknown>
+        if (isWorkersAi) {
+          payload = { prompt: body.prompt.trim() }
+        } else {
+          payload = {
+            model: image.model,
+            prompt: body.prompt.trim(),
+            n: 1,
+          }
+          if (typeof body.width === 'number' && typeof body.height === 'number') {
+            payload.size = `${body.width}x${body.height}`
+          }
         }
 
-        const upstream = await fetch(imageGenerationsUrl(endpoint.baseUrl), {
+        const upstream = await fetch(upstreamUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -406,6 +416,30 @@ export class LlmLoopbackServer {
         }
 
         const contentType = upstream.headers.get('content-type') ?? ''
+        if (isWorkersAi) {
+          const decoded = await upstream.json() as {
+            result?: { image?: string }
+            errors?: { message?: string }[]
+          }
+          const base64Image = decoded.result?.image
+          if (typeof base64Image !== 'string' || base64Image === '') {
+            const raw = decoded.errors?.[0]?.message ?? 'Workers AI returned no image'
+            return reply.status(502).send({
+              error: {
+                message: sanitizeUpstreamErrorMessage(raw, 502),
+                type: 'upstream_error',
+              },
+            })
+          }
+          return reply.status(200).send({
+            created: Math.floor(Date.now() / 1000),
+            data: [{
+              b64_json: base64Image,
+              mime_type: 'image/jpeg',
+            }],
+          })
+        }
+
         if (contentType.includes('application/json')) {
           return reply.status(200).send(await upstream.json())
         }
@@ -449,4 +483,38 @@ export class LlmLoopbackServer {
     await this.app.close()
     this.running = false
   }
+}
+
+/**
+ * Whether an image route speaks the Cloudflare Workers AI protocol.
+ *
+ * Workers AI places the model in the URL path, accepts only `{ prompt }`, and
+ * answers `{ result: { image } }` instead of the OpenAI image schema.
+ * @param provider - the Admin-selected provider route.
+ * @param baseUrl - the catalog base URL for that route.
+ * @returns true when the route targets Workers AI.
+ */
+function isCloudflareWorkersAi(provider: string, baseUrl: string): boolean {
+  return provider.trim().toLowerCase() === 'cloudflare-workers-ai'
+    || /\/accounts\/[^/]+\/ai\/run\/?$/.test(baseUrl.trim())
+}
+
+/** Expand `${VAR}` placeholders against the process environment. */
+function expandEnvVars(value: string): string {
+  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (match, name: string) => {
+    const resolved = process.env[name]
+    return resolved === undefined ? match : resolved
+  })
+}
+
+/**
+ * Workers AI URL for one model, keeping any literal `/ai/run` suffix intact.
+ * @param baseUrl - catalog base URL, possibly carrying `${VAR}` placeholders.
+ * @param model - the model id to append to the run path.
+ * @returns the absolute `.../ai/run/<model>` URL.
+ */
+function workersAiRunUrl(baseUrl: string, model: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '')
+  const withRun = trimmed.endsWith('/ai/run') ? trimmed : `${trimmed}/ai/run`
+  return `${withRun}/${model.trim().replace(/^\/+/, '')}`
 }

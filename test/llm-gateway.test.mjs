@@ -508,6 +508,124 @@ test('llm gateway: image generation fails explicitly when the Admin image route 
   assert.equal(JSON.parse(res.body).error.type, 'configuration_error')
 })
 
+test('llm gateway: workers ai image route uses the model path and maps result.image', async () => {
+  const oldFetch = globalThis.fetch
+  let capturedUrl = ''
+  let capturedBody = null
+  const b64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02]).toString('base64')
+
+  globalThis.fetch = async (url, options) => {
+    capturedUrl = String(url)
+    capturedBody = JSON.parse(options.body)
+    return new Response(JSON.stringify({ result: { image: b64 }, success: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
+  try {
+    const { server, credentialsResolver } = createTestSetup({
+      routing: {
+        version: 1,
+        mask: { enabled: true, publicModelId: 'copy-monster-default', publicModelName: 'Model CopyMonster', applyToTenantsOnly: true },
+        routing: {
+          light: { provider: '', model: '', tasks: [] },
+          heavy: { provider: '', model: '', tasks: [] },
+        },
+        failover: { enabled: false, primary: { provider: 'route-a', model: 'model-a' }, chain: [] },
+        image: {
+          provider: 'cloudflare-workers-ai',
+          model: '@cf/black-forest-labs/flux-1-schnell',
+          credentialRef: 'catalog:cloudflare-workers-ai',
+        },
+      },
+      providerCatalog: {
+        resolve: async (provider) => provider === 'cloudflare-workers-ai'
+          ? {
+            provider,
+            baseUrl: 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run',
+            apiKeyEnv: 'CLOUDFLARE_WORKERS_AI_API_KEY',
+          }
+          : undefined,
+      },
+    })
+    credentialsResolver.resolveKeyForProvider = async (ref) =>
+      ref === 'catalog:cloudflare-workers-ai' ? 'cf-key' : undefined
+
+    const token = createTenantToken({ userId: 'user-1', slug: 'tenant-one', secret: SECRET })
+
+    const res = await server.getFastify().inject({
+      method: 'POST',
+      url: '/internal/v1/images/generations',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { prompt: 'a red fox in the snow' },
+    })
+
+    assert.equal(res.statusCode, 200)
+    assert.match(
+      capturedUrl,
+      /\/accounts\/acc-1\/ai\/run\/@cf\/black-forest-labs\/flux-1-schnell$/,
+      'model is placed in the URL path',
+    )
+    assert.deepEqual(capturedBody, { prompt: 'a red fox in the snow' }, 'only prompt is sent')
+    const body = JSON.parse(res.body)
+    assert.equal(body.data[0].b64_json, b64)
+    assert.equal(body.data[0].mime_type, 'image/jpeg')
+  } finally {
+    globalThis.fetch = oldFetch
+  }
+})
+
+test('llm gateway: workers ai image route reports a missing image as an upstream error', async () => {
+  const oldFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ result: {}, success: false }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  })
+
+  try {
+    const { server, credentialsResolver } = createTestSetup({
+      routing: {
+        version: 1,
+        mask: { enabled: true, publicModelId: 'copy-monster-default', publicModelName: 'Model CopyMonster', applyToTenantsOnly: true },
+        routing: {
+          light: { provider: '', model: '', tasks: [] },
+          heavy: { provider: '', model: '', tasks: [] },
+        },
+        failover: { enabled: false, primary: { provider: 'route-a', model: 'model-a' }, chain: [] },
+        image: {
+          provider: 'cloudflare-workers-ai',
+          model: '@cf/black-forest-labs/flux-1-schnell',
+          credentialRef: 'catalog:cloudflare-workers-ai',
+        },
+      },
+      providerCatalog: {
+        resolve: async (provider) => provider === 'cloudflare-workers-ai'
+          ? {
+            provider,
+            baseUrl: 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run',
+            apiKeyEnv: 'CLOUDFLARE_WORKERS_AI_API_KEY',
+          }
+          : undefined,
+      },
+    })
+    credentialsResolver.resolveKeyForProvider = async () => 'cf-key'
+
+    const token = createTenantToken({ userId: 'user-1', slug: 'tenant-one', secret: SECRET })
+    const res = await server.getFastify().inject({
+      method: 'POST',
+      url: '/internal/v1/images/generations',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { prompt: 'a slide' },
+    })
+
+    assert.equal(res.statusCode, 502)
+    assert.equal(JSON.parse(res.body).error.type, 'upstream_error')
+  } finally {
+    globalThis.fetch = oldFetch
+  }
+})
+
 test('llm gateway: chat fails explicitly when the Admin primary route is empty', async () => {
   const { server } = createTestSetup({
     routing: {
