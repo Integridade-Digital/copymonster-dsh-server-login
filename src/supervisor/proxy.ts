@@ -284,6 +284,28 @@ function proxyHttp(
 }
 
 
+/** Query parameter the failure page uses to request a fresh launch. */
+const RETRY_PARAM = 'cm_retry'
+/** Minimum gap between retries of one tenant, so a held key cannot loop provisioning. */
+const RETRY_COOLDOWN_MS = 10_000
+const lastRetryAt = new Map<string, number>()
+
+/**
+ * Whether a request on a failed tenant asks for a new launch and may have one.
+ * @param url - raw request URL.
+ * @param userId - tenant asking.
+ * @param now - current time in ms.
+ * @returns true when a relaunch should start.
+ */
+export function shouldRetryLaunch(url: string | undefined, userId: string, now = Date.now()): boolean {
+  const query = (url ?? '').split('?')[1] ?? ''
+  if (new URLSearchParams(query).get(RETRY_PARAM) !== '1') return false
+  const previous = lastRetryAt.get(userId)
+  if (previous !== undefined && now - previous < RETRY_COOLDOWN_MS) return false
+  lastRetryAt.set(userId, now)
+  return true
+}
+
 const launchingHtmlPath = join(dirname(fileURLToPath(import.meta.url)), '../../web/launching.html')
 let cachedLaunchingHtml = ''
 /**
@@ -298,7 +320,9 @@ function getFailureHtml(lastError: string | undefined): string {
   const reason = lastError === undefined || lastError === ''
     ? 'unknown'
     : lastError.replace(/[<>&"']/g, '')
-  const retry = `<button type="button" onclick="location.reload()">Tentar novamente</button>`
+  // The retry asks for a fresh launch; a plain reload would only show the
+  // recorded failure again.
+  const retry = `<button type="button" onclick="location.replace('/?${RETRY_PARAM}=1')">Tentar novamente</button>`
   return `<!doctype html><html lang="pt"><head><meta charset="utf-8">`
     + `<meta name="viewport" content="width=device-width,initial-scale=1">`
     + `<title>Workspace indisponível</title></head><body>`
@@ -469,6 +493,20 @@ export async function registerDshProxy(app: FastifyInstance): Promise<void> {
       // A browser asking for a page, rather than an API client asking for JSON.
       const wantsHtml = request.method === 'GET'
         && ((request.headers.accept ?? '').includes('text/html') || request.raw.url === '/' || request.raw.url === '')
+
+      if (access.error === 'not_running' && access.state === 'failed' && wantsHtml
+        && access.userId !== undefined && shouldRetryLaunch(request.raw.url, access.userId)) {
+        // "Tentar novamente": start a new attempt (which clears the recorded
+        // failure) once the operator fixed the cause, then show the launching page.
+        const user = await app.db.findUserById(access.userId)
+        if (user !== undefined) {
+          await launchTenant(app, user)
+          // Back to the clean URL, so the launching page's reloads never ask
+          // for another attempt.
+          reply.header('cache-control', 'no-store').redirect('/', 303)
+          return
+        }
+      }
 
       if (access.error === 'not_running' && access.state === 'failed' && wantsHtml) {
         // The last launch was refused (for example, the Linux account belongs to

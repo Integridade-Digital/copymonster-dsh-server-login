@@ -114,6 +114,11 @@ export function findUserById(db: Database, id: string): User | undefined {
   return row ? toUser(row as Record<string, unknown>) : undefined
 }
 
+export function findUserByUid(db: Database, uid: number): User | undefined {
+  const row = prepare(db, `SELECT ${USER_COLS} FROM users WHERE uid = ?`).get(uid)
+  return row ? toUser(row as Record<string, unknown>) : undefined
+}
+
 export function findUserBySupabaseSub(db: Database, supabaseSub: string): User | undefined {
   const row = prepare(db, `SELECT ${USER_COLS} FROM users WHERE supabase_sub = ?`).get(supabaseSub)
   return row ? toUser(row as Record<string, unknown>) : undefined

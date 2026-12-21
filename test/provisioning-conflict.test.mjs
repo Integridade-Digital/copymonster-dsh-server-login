@@ -58,6 +58,25 @@ t.byName[name] = Number(uid); t.byUid[String(uid)] = name;
 fs.writeFileSync(process.env.ACCOUNTS, JSON.stringify(t));
 '`)
 
+  script(dir, 'pgrep', `ARGV="$*" node -e '
+const t = JSON.parse(require("fs").readFileSync(process.env.ACCOUNTS, "utf8"));
+const uid = process.env.ARGV.split(" ")[1];
+process.exit((t.running ?? []).includes(Number(uid)) ? 0 : 1);
+'`)
+  script(dir, 'userdel', `ARGV="$*" node -e '
+const fs = require("fs"); const t = JSON.parse(fs.readFileSync(process.env.ACCOUNTS, "utf8"));
+const name = process.env.ARGV.split(" ").pop();
+const uid = t.byName[name]; if (uid === undefined) process.exit(6);
+delete t.byName[name]; delete t.byUid[String(uid)]; delete t.groups[name];
+t.deleted = [...(t.deleted ?? []), name];
+fs.writeFileSync(process.env.ACCOUNTS, JSON.stringify(t));
+'`)
+  script(dir, 'groupdel', `ARGV="$*" node -e '
+const fs = require("fs"); const t = JSON.parse(fs.readFileSync(process.env.ACCOUNTS, "utf8"));
+delete t.groups[process.env.ARGV.split(" ").pop()];
+fs.writeFileSync(process.env.ACCOUNTS, JSON.stringify(t));
+'`)
+
   return { dir, table }
 }
 
@@ -79,7 +98,7 @@ async function withProvisioning(run) {
   }
 }
 
-function spawner(LocalSpawner, uid, username) {
+function spawner(LocalSpawner, uid, username, uidOwners = {}) {
   const config = {
     dataRoot: '/tmp/dsh-provision-test',
     isolationMode: 'account',
@@ -95,21 +114,29 @@ function spawner(LocalSpawner, uid, username) {
     config,
     async () => null,
     async () => uid,
-    { findUserById: async () => ({ id: 'tenant-1', username, uid }) },
+    {
+      findUserById: async () => ({ id: 'tenant-1', username, uid }),
+      findUserByUid: async (value) => uidOwners[value],
+    },
   )
 }
 
-async function attempt(LocalSpawner, uid, username) {
+async function attempt(LocalSpawner, uid, username, uidOwners) {
   // The SSO exchange calls this same entry point, so a conflict fails the login.
-  const instance = spawner(LocalSpawner, uid, username)
+  const instance = spawner(LocalSpawner, uid, username, uidOwners)
   return instance.ensureLinuxAccount('tenant-1')
 }
 
-test('provisioning: a free uid and name create the account', async () => {
+const read = () => JSON.parse(execFileSync('cat', [process.env.ACCOUNTS], { encoding: 'utf8' }))
+const seed = (table) => writeFileSync(process.env.ACCOUNTS, JSON.stringify(table))
+
+test('provisioning: a free uid creates a namespaced cm- account', async () => {
   await withProvisioning(async (LocalSpawner) => {
     await attempt(LocalSpawner, 100010, 'alice')
-    const table = JSON.parse(execFileSync('cat', [process.env.ACCOUNTS], { encoding: 'utf8' }))
-    assert.equal(table.byName.alice, 100010)
+    const table = read()
+    assert.equal(table.byName['cm-alice'], 100010)
+    assert.equal(table.groups['cm-alice'], 100010)
+    assert.equal(table.byName.alice, undefined)
   })
 })
 
@@ -117,29 +144,84 @@ test('provisioning: an existing match is idempotent', async () => {
   await withProvisioning(async (LocalSpawner) => {
     await attempt(LocalSpawner, 100010, 'alice')
     await attempt(LocalSpawner, 100010, 'alice')
-    const table = JSON.parse(execFileSync('cat', [process.env.ACCOUNTS], { encoding: 'utf8' }))
-    assert.equal(table.byName.alice, 100010)
+    assert.equal(read().byName['cm-alice'], 100010)
   })
 })
 
-test('provisioning: a name already owned by another uid is a conflict', async () => {
+test('provisioning: a tenant created before the prefix keeps its plain account', async () => {
   await withProvisioning(async (LocalSpawner) => {
-    const table = { byName: { alice: 100008 }, byUid: { 100008: 'alice' }, groups: { alice: 100008 } }
-    writeFileSync(process.env.ACCOUNTS, JSON.stringify(table))
+    seed({ byName: { alice: 100010 }, byUid: { 100010: 'alice' }, groups: { alice: 100010 } })
+    await attempt(LocalSpawner, 100010, 'alice')
+    const table = read()
+    assert.equal(table.byName.alice, 100010)
+    assert.equal(table.byName['cm-alice'], undefined)
+  })
+})
+
+test('provisioning: a host account with the same plain name no longer blocks the tenant', async () => {
+  // The production case: "adriano" already existed on the host with another uid.
+  await withProvisioning(async (LocalSpawner) => {
+    seed({ byName: { adriano: 1001 }, byUid: { 1001: 'adriano' }, groups: { adriano: 1001 } })
+    await attempt(LocalSpawner, 100010, 'adriano')
+    const table = read()
+    assert.equal(table.byName.adriano, 1001, 'the host account is untouched')
+    assert.equal(table.byName['cm-adriano'], 100010)
+  })
+})
+
+test('provisioning: a stale cm- account of a removed tenant is recovered', async () => {
+  await withProvisioning(async (LocalSpawner) => {
+    seed({ byName: { 'cm-alice': 100008 }, byUid: { 100008: 'cm-alice' }, groups: { 'cm-alice': 100008 } })
+    await attempt(LocalSpawner, 100010, 'alice')
+    const table = read()
+    assert.deepEqual(table.deleted, ['cm-alice'])
+    assert.equal(table.byName['cm-alice'], 100010)
+  })
+})
+
+test('provisioning: a cm- account whose uid another tenant holds is a conflict', async () => {
+  await withProvisioning(async (LocalSpawner) => {
+    seed({ byName: { 'cm-alice': 100008 }, byUid: { 100008: 'cm-alice' }, groups: { 'cm-alice': 100008 } })
+    await assert.rejects(
+      () => attempt(LocalSpawner, 100010, 'alice', { 100008: { id: 'other', username: 'other', uid: 100008 } }),
+      (error) => error.name === 'ProvisioningConflict' && error.mismatch === 'uid' && error.actual === 100008,
+    )
+    assert.equal(read().byName['cm-alice'], 100008, 'the account is kept')
+  })
+})
+
+test('provisioning: a cm- account with running processes is a conflict', async () => {
+  await withProvisioning(async (LocalSpawner) => {
+    seed({ byName: { 'cm-alice': 100008 }, byUid: { 100008: 'cm-alice' }, groups: { 'cm-alice': 100008 }, running: [100008] })
     await assert.rejects(
       () => attempt(LocalSpawner, 100010, 'alice'),
-      (error) => error.name === 'ProvisioningConflict' && error.mismatch === 'uid' && error.actual === 100008,
+      (error) => error.name === 'ProvisioningConflict' && error.mismatch === 'uid',
+    )
+  })
+})
+
+test('provisioning: a cm- account outside the tenant range is a conflict', async () => {
+  await withProvisioning(async (LocalSpawner) => {
+    seed({ byName: { 'cm-alice': 1002 }, byUid: { 1002: 'cm-alice' }, groups: { 'cm-alice': 1002 } })
+    await assert.rejects(
+      () => attempt(LocalSpawner, 100010, 'alice'),
+      (error) => error.name === 'ProvisioningConflict' && error.mismatch === 'uid',
     )
   })
 })
 
 test('provisioning: a uid already owned by another name is a conflict', async () => {
   await withProvisioning(async (LocalSpawner) => {
-    const table = { byName: { bob: 100010 }, byUid: { 100010: 'bob' }, groups: { bob: 100010 } }
-    writeFileSync(process.env.ACCOUNTS, JSON.stringify(table))
+    seed({ byName: { bob: 100010 }, byUid: { 100010: 'bob' }, groups: { bob: 100010 } })
     await assert.rejects(
       () => attempt(LocalSpawner, 100010, 'alice'),
       (error) => error.name === 'ProvisioningConflict' && error.mismatch === 'name',
     )
   })
+})
+
+test('provisioning: a slug too long for a Linux name falls back to cm-<uid>', async () => {
+  const { linuxAccountName } = await import('../lib/supervisor/orchestrator.js')
+  assert.equal(linuxAccountName('alice', 100010), 'cm-alice')
+  assert.equal(linuxAccountName('a'.repeat(30), 100010), 'cm-100010')
 })

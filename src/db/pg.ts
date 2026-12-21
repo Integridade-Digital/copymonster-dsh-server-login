@@ -114,6 +114,11 @@ export class PgAdapter implements DbAdapter {
     return rows.length > 0 ? toUser(rows[0] as Record<string, unknown>) : undefined
   }
 
+  async findUserByUid(uid: number): Promise<User | undefined> {
+    const { rows } = await this.pool.query(`SELECT ${USER_COLS} FROM users WHERE uid = $1`, [uid])
+    return rows.length > 0 ? toUser(rows[0] as Record<string, unknown>) : undefined
+  }
+
   async findUserBySupabaseSub(supabaseSub: string): Promise<User | undefined> {
     const { rows } = await this.pool.query(`SELECT ${USER_COLS} FROM users WHERE supabase_sub = $1`, [supabaseSub])
     return rows.length > 0 ? toUser(rows[0] as Record<string, unknown>) : undefined

@@ -157,6 +157,27 @@ test('Fase 5 / Teste D: a failed tenant reports 503 with a retry page, never the
   await app.close()
 })
 
+test('failure page retry: "Tentar novamente" starts a fresh launch and returns to /', async () => {
+  const { app, tenant, sessions } = makeApp({ lifecycle: { state: 'failed', lastError: 'ProvisioningConflict:uid' } })
+  let launches = 0
+  const original = app.supervisor.launch
+  app.supervisor.launch = async (...args) => { launches += 1; return original.apply(app.supervisor, args) }
+  const { cookie, tokenHash } = sessionCookie(tenant)
+  sessions.set(tokenHash, { expiresAt: Date.now() + 60_000 })
+  await registerDshProxy(app)
+  const page = await app.inject({ method: 'GET', url: '/', headers: { ...host(), cookie, accept: 'text/html' } })
+  assert.match(page.body, /cm_retry=1/)
+  assert.equal(launches, 0, 'showing the failure never relaunches')
+  const res = await app.inject({ method: 'GET', url: '/?cm_retry=1', headers: { ...host(), cookie, accept: 'text/html' } })
+  assert.equal(res.statusCode, 303)
+  assert.equal(res.headers.location, '/')
+  assert.equal(launches, 1)
+  const again = await app.inject({ method: 'GET', url: '/?cm_retry=1', headers: { ...host(), cookie, accept: 'text/html' } })
+  assert.equal(again.statusCode, 503, 'a second retry inside the cooldown shows the failure')
+  assert.equal(launches, 1)
+  await app.close()
+})
+
 test('Fase 5 / Teste D: a starting tenant keeps the launching page', async () => {
   const { app, tenant, sessions } = makeApp({ lifecycle: { state: 'starting' } })
   const { cookie, tokenHash } = sessionCookie(tenant)

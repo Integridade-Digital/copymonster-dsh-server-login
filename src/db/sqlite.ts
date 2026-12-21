@@ -29,6 +29,7 @@ import {
   findSessionWithUser as findSessionWithUserSync,
   hasActiveSession as hasActiveSessionSync,
   findUserById as findUserByIdSync,
+  findUserByUid as findUserByUidSync,
   findUserBySlug as findUserBySlugSync,
   findUserByUsername as findUserByUsernameSync,
   findUserBySupabaseSub as findUserBySupabaseSubSync,
@@ -99,6 +100,10 @@ export class SqliteAdapter implements DbAdapter {
 
   async findUserById(id: string): Promise<User | undefined> {
     return findUserByIdSync(this.db, id)
+  }
+
+  async findUserByUid(uid: number): Promise<User | undefined> {
+    return findUserByUidSync(this.db, uid)
   }
 
   async findUserBySupabaseSub(supabaseSub: string): Promise<User | undefined> {

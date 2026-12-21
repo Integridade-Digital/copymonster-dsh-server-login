@@ -106,6 +106,21 @@ function describeSpawnFailure(error: unknown): string {
   return line === '' ? name : `${name}: ${line.slice(0, 200)}`
 }
 
+/** Prefix of the Linux accounts this orchestrator creates for tenants. */
+export const TENANT_ACCOUNT_PREFIX = 'cm-'
+
+/**
+ * Linux account name for a tenant: `cm-<username>`, or `cm-<uid>` when the
+ * username would not make a valid account name of at most 32 characters.
+ * @param username - tenant username (subdomain slug).
+ * @param uid - tenant uid.
+ * @returns the account name.
+ */
+export function linuxAccountName(username: string, uid: number): string {
+  const candidate = `${TENANT_ACCOUNT_PREFIX}${username.toLowerCase()}`
+  return /^[a-z][a-z0-9-]{0,31}$/.test(candidate) ? candidate : `${TENANT_ACCOUNT_PREFIX}${uid}`
+}
+
 export class LocalSpawner implements Spawner {
   private readonly mains = new Map<string, Instance>()
   private readonly watchdogs = new Map<string, Instance>()
@@ -128,7 +143,11 @@ export class LocalSpawner implements Spawner {
     /** Resolve the user's assigned Linux uid (falls back to hash when unset). */
     private readonly resolveUid: (userId: string) => Promise<number>,
     /** Database adapter: usernames for Linux provisioning, plan limits for scopes. */
-    private readonly db: { findUserById(id: string): Promise<User | undefined> },
+    private readonly db: {
+      findUserById(id: string): Promise<User | undefined>
+      /** Tenant holding a uid, used to prove a leftover account stale. */
+      findUserByUid?(uid: number): Promise<User | undefined>
+    },
   ) {
     this.portGuard = createPortGuard(config.portGuard)
     // Rules survive a restart in kernel state while this process's `guarded`
@@ -152,29 +171,45 @@ export class LocalSpawner implements Spawner {
   /**
    * Ensure the Linux user/group for the tenant's UID exists (idempotent).
    *
+   * New tenants get a namespaced account (`cm-<username>`) so a tenant can never
+   * collide with an account the host already has (an operator's login, a
+   * service user, or a leftover from another product). Tenants provisioned
+   * before the prefix keep their plain-named account as long as it carries
+   * their uid.
+   *
    * Resolves the account by name *and* by uid before touching anything: when
-   * either exists with a value that does not match the database, the tenant's
-   * files and processes belong to another identity, and creating or reusing the
-   * account would hand one tenant another tenant's home. That case throws a
+   * the uid belongs to an unrelated account, or the namespaced name belongs to
+   * another uid that cannot be proven stale, the tenant's files and processes
+   * would belong to another identity, and provisioning throws a
    * {@link ProvisioningConflict} instead of continuing.
    */
   private async provisionLinuxUser(userId: string): Promise<void> {
     const uid = await this.resolveUid(userId)
     const user = await this.db.findUserById(userId)
-    const username = user?.username ?? `user-${uid}`
+    const legacyName = user?.username ?? `user-${uid}`
+    const username = linuxAccountName(legacyName, uid)
 
-    const byName = this.accountId('-u', username)
     const byUid = this.accountName(uid)
-
-    if (byName !== undefined && byName !== uid) {
-      throw new ProvisioningConflict(userId, 'uid', byName, uid)
-    }
-    if (byUid !== undefined && byUid !== username) {
-      throw new ProvisioningConflict(userId, 'name', byUid, username)
-    }
-    if (byName === uid && byUid === username) {
-      await this.assertGroup(uid, username)
+    if (byUid !== undefined) {
+      // The uid already has an account: it must be this tenant's, under the
+      // current or the pre-prefix name.
+      if (byUid !== username && byUid !== legacyName) {
+        throw new ProvisioningConflict(userId, 'name', byUid, username)
+      }
+      if (this.accountId('-u', byUid) !== uid) {
+        throw new ProvisioningConflict(userId, 'uid', this.accountId('-u', byUid), uid)
+      }
+      await this.assertGroup(uid, byUid)
       return
+    }
+
+    // The uid is free. A namespaced account with that name but another uid is
+    // a leftover only when nothing else can still own it.
+    const byName = this.accountId('-u', username)
+    if (byName !== undefined && byName !== uid) {
+      if (!(await this.removeStaleAccount(username, byName))) {
+        throw new ProvisioningConflict(userId, 'uid', byName, uid)
+      }
     }
 
     // Group first, and only when both its id and its name are free.
@@ -186,30 +221,28 @@ export class LocalSpawner implements Spawner {
         const detail = error instanceof Error ? error.message : String(error)
         throw new ProvisioningError(userId, `groupadd failed for gid ${uid}: ${detail}`)
       }
-    } else if (groupName !== username && byName === undefined) {
+    } else if (groupName !== username) {
       // The gid belongs to an unrelated group; sharing it would put the tenant
       // in that group.
       throw new ProvisioningConflict(userId, 'gid', groupName, username)
     }
 
-    if (byName === undefined) {
-      try {
-        execFileSync('useradd', [
-          '-u', String(uid),
-          '-g', String(uid),
-          '-d', userRoot(this.config.dataRoot, userId),
-          '-M',
-          '-s', '/bin/bash',
-          username
-        ], { stdio: 'ignore' })
-      } catch (error: unknown) {
-        // A concurrent spawn may have won the race; accept only a verified match.
-        const retryName = this.accountId('-u', username)
-        const retryUid = this.accountName(uid)
-        if (retryName !== uid || retryUid !== username) {
-          const detail = error instanceof Error ? error.message : String(error)
-          throw new ProvisioningError(userId, `useradd failed for uid ${uid} (${username}): ${detail}`)
-        }
+    try {
+      execFileSync('useradd', [
+        '-u', String(uid),
+        '-g', String(uid),
+        '-d', userRoot(this.config.dataRoot, userId),
+        '-M',
+        '-s', '/bin/bash',
+        username
+      ], { stdio: 'ignore' })
+    } catch (error: unknown) {
+      // A concurrent spawn may have won the race; accept only a verified match.
+      const retryName = this.accountId('-u', username)
+      const retryUid = this.accountName(uid)
+      if (retryName !== uid || retryUid !== username) {
+        const detail = error instanceof Error ? error.message : String(error)
+        throw new ProvisioningError(userId, `useradd failed for uid ${uid} (${username}): ${detail}`)
       }
     }
 
@@ -217,6 +250,48 @@ export class LocalSpawner implements Spawner {
     const actualUid = this.accountId('-u', username)
     if (actualUid !== uid) {
       throw new ProvisioningConflict(userId, 'uid', actualUid, uid)
+    }
+  }
+
+  /**
+   * Remove a namespaced tenant account left behind by a tenant that no longer
+   * owns its uid (for example, an account recreated after a failed signup).
+   *
+   * Only removes the account when every check proves it stale: the uid lies in
+   * the tenant range, no tenant in the database holds it, and no process runs
+   * under it. Files are kept (`userdel` without `-r`).
+   * @param name - namespaced account name.
+   * @param staleUid - uid the account currently carries.
+   * @returns true when the account was removed.
+   */
+  private async removeStaleAccount(name: string, staleUid: number): Promise<boolean> {
+    if (!name.startsWith(TENANT_ACCOUNT_PREFIX)) return false
+    if (!(staleUid > this.config.baseUid)) return false
+    if (this.db.findUserByUid === undefined) return false
+    if ((await this.db.findUserByUid(staleUid)) !== undefined) return false
+    if (this.hasProcesses(staleUid)) return false
+    try {
+      execFileSync('userdel', [name], { stdio: 'ignore' })
+    } catch {
+      return false
+    }
+    // userdel drops the primary group on most systems; remove it otherwise.
+    const leftover = this.groupName(staleUid)
+    if (leftover === name) {
+      try { execFileSync('groupdel', [name], { stdio: 'ignore' }) } catch { /* verified below */ }
+    }
+    return this.accountId('-u', name) === undefined && this.groupName(staleUid) !== name
+  }
+
+  /** Whether any process runs under a uid (unknown counts as yes). */
+  private hasProcesses(uid: number): boolean {
+    try {
+      execFileSync('pgrep', ['-u', String(uid)], { stdio: 'ignore' })
+      return true
+    } catch (error: unknown) {
+      // pgrep exits 1 when nothing matches; anything else is not proof.
+      const status = (error as { status?: number }).status
+      return status !== 1
     }
   }
 

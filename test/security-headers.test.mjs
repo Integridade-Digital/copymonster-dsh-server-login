@@ -44,6 +44,9 @@ test('the policy forbids framing and inline-script escapes', async () => {
   // The launching page reloads via an inline script; without 'unsafe-inline'
   // the page would never advance.
   assert.match(ORCHESTRATOR_CSP, /script-src 'self' 'unsafe-inline'/)
+  // Cloudflare Web Analytics: its beacon script and reporting endpoint only.
+  assert.match(ORCHESTRATOR_CSP, /script-src [^;]*https:\/\/static\.cloudflareinsights\.com/)
+  assert.match(ORCHESTRATOR_CSP, /connect-src 'self' https:\/\/cloudflareinsights\.com(;|$)/)
 })
 
 test('headers also cover a 404 from the orchestrator', async () => {

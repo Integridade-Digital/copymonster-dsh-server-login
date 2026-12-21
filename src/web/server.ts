@@ -70,11 +70,13 @@ export const TRUSTED_PROXY_PEERS: readonly string[] = ['127.0.0.1', '::1']
  */
 export const ORCHESTRATOR_CSP = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+  // Cloudflare Web Analytics injects its beacon into pages served through the
+  // edge; allow that script and its reporting endpoint only.
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://static.cloudflareinsights.com",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
-  "connect-src 'self'",
+  "connect-src 'self' https://cloudflareinsights.com",
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self'",
